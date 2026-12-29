@@ -26,7 +26,7 @@
       <div class="join-badge"><span data-icon="logo" data-size="30"></span></div>
       <div class="join-kicker">실시간 멀티플레이 · 3D 1인칭</div>
       <h1>동현의 패딩 찾기</h1>
-      <p class="join-desc">거대한 강당에 쌓인 <b>500개의 패딩 산더미</b>.<br />그 속에 숨은 <b>진짜 동현의 검은 패딩</b>은 단 하나!</p>
+      <p class="join-desc">거대한 강당에 <b>실제 물리로 쌓인 800개의 패딩 산더미</b>.<br />밟고 올라가 뒤지고, 그 속에 숨은 <b>진짜 동현의 검은 패딩</b>은 단 하나!</p>
       <form id="join-form" autocomplete="off">
         <label for="nickname">닉네임</label>
         <div class="join-row">
@@ -35,12 +35,13 @@
         </div>
       </form>
       <div class="join-rules">
-        <div class="rule"><span class="rule-ico gold" data-icon="target"></span><div><b>찾기</b> — 패딩 하나를 들어 참고 사진과 360° 비교</div></div>
+        <div class="rule"><span class="rule-ico gold" data-icon="target"></span><div><b>조준 &amp; 집기</b> — 패딩을 조준해 클릭/탭, 참고 사진과 360° 비교</div></div>
         <div class="rule"><span class="rule-ico green" data-icon="check"></span><div><b>이거다! 선택</b> — 진짜면 전체 승리, 가짜면 감옥행</div></div>
-        <div class="rule"><span class="rule-ico red" data-icon="trash"></span><div><b>아니다, 버리기</b> — 진짜를 버리면 전체 실패!</div></div>
+        <div class="rule"><span class="rule-ico red" data-icon="trash"></span><div><b>아니다, 버리기</b> — "펑!" 사라짐 · 진짜를 버리면 전체 실패</div></div>
+        <div class="rule vip-rule"><span class="rule-ico gold" data-icon="crown"></span><div><b>VIP 라운지</b> — 가장 많이 찾은 1등만! 감옥 옆 통유리 룸에서 침대·소파로 강당 감상</div></div>
       </div>
     </div>
-    <div class="join-foot">PC: WASD / 방향키 이동 · 마우스 드래그 시점 · 클릭/F 집기 &nbsp;|&nbsp; 모바일: 조이스틱 · 화면 드래그 · 패딩 터치</div>
+    <div class="join-foot">PC: WASD 이동 · Space 점프 · 마우스 드래그 시점 · 클릭/F 집기 &nbsp;|&nbsp; 모바일: 조이스틱 · 화면 드래그 · 점프/집기 버튼</div>
   </div>
 
   <!-- ============ HUD ============ -->
@@ -53,8 +54,9 @@
       </div>
       <div class="hud-stats">
         <div class="stat" title="현재 접속자 수"><span data-icon="users" data-size="16"></span><span class="stat-label">접속</span><b id="stat-online">1</b></div>
-        <div class="stat" title="산더미에 남은 패딩 수"><span data-icon="padding" data-size="16"></span><span class="stat-label">남은 패딩</span><b id="stat-left">500</b></div>
+        <div class="stat" title="산더미에 남은 패딩 수"><span data-icon="padding" data-size="16"></span><span class="stat-label">남은 패딩</span><b id="stat-left">800</b></div>
         <div class="stat" title="감옥에 갇힌 사람 수"><span data-icon="jail" data-size="16"></span><span class="stat-label">감옥</span><b id="stat-jail">0</b></div>
+        <div class="stat vip-stat" title="VIP 라운지 주인 (최다 패딩 발견자)"><span data-icon="crown" data-size="16"></span><span class="stat-label">VIP</span><b id="stat-vip">없음</b></div>
       </div>
       <div class="hud-actions">
         <button id="btn-panel" class="icon-btn" title="채팅/소식"><span data-icon="chat" data-size="18"></span></button>
@@ -63,9 +65,11 @@
     </div>
 
     <div id="crosshair"><span></span></div>
+    <div id="aim-label" class="hidden"></div>
     <div id="prompt" class="hidden"></div>
     <div id="banner" class="hidden"></div>
     <div id="toast" class="hidden"></div>
+    <div id="pose-hint" class="hidden"></div>
 
     <div id="jail-notice" class="hidden">
       <span data-icon="jail" data-size="18"></span>
@@ -85,7 +89,9 @@
     <div id="joystick" class="mobile-only">
       <div id="joy-base"><div id="joy-knob"></div></div>
     </div>
-    <button id="btn-grab" class="mobile-only grab-btn"><span data-icon="target" data-size="18"></span>집기</button>
+    <button id="btn-action" class="mobile-only action-btn hidden"><span id="btn-action-ico"></span><span id="btn-action-label"></span></button>
+    <button id="btn-jump" class="mobile-only jump-btn"><span data-icon="jump" data-size="24"></span><span>점프</span></button>
+    <button id="btn-grab" class="mobile-only grab-btn"><span data-icon="target" data-size="22"></span><span>집기</span></button>
   </div>
 
   <!-- ============ 패딩 비교(검사) 오버레이 ============ -->
@@ -102,7 +108,7 @@
         </div>
         <div class="inspect-actions">
           <button id="btn-choose" class="btn choose"><span data-icon="check" data-size="19"></span><span><b>이거다! 선택</b><small>진짜면 승리 · 가짜면 감옥행</small></span></button>
-          <button id="btn-discard" class="btn discard"><span data-icon="trash" data-size="19"></span><span><b>아니다, 버리기</b><small>영구 제거 · 진짜면 전체 실패</small></span></button>
+          <button id="btn-discard" class="btn discard"><span data-icon="trash" data-size="19"></span><span><b>아니다, 버리기</b><small>펑! 사라짐 · 진짜면 전체 실패</small></span></button>
         </div>
       </section>
       <section class="inspect-card refcard">

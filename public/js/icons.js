@@ -16,6 +16,9 @@ const P = {
   alert: '<path d="M12 3.5 21.5 20h-19L12 3.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M12 9.5v5M12 17.2v.4" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>',
   crown: '<path d="M3.5 8l4.2 4L12 5l4.3 7 4.2-4-1.4 11h-14L3.5 8z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>',
   chatBubble: '<path d="M4 5.5h16v11H9.5L4 20V5.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>',
+  jump: '<path d="M12 20V6M12 6l-5 5M12 6l5 5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M5 21h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
+  bed: '<path d="M3 18v-7a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v7M3 15h18M6 9V6.5h5V9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="8" cy="11.5" r="1.4" fill="none" stroke="currentColor" stroke-width="1.6"/>',
+  sofa: '<path d="M4 12V9a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v3M3 12h18v4a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-4zM6 17v2M18 17v2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>',
 };
 export function icon(name, size = 18, cls = '') {
   const body = P[name] || P.logo;

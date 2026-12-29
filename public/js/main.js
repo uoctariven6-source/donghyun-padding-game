@@ -1,12 +1,16 @@
-// main.js — 《동현의 패딩 찾기》 클라이언트: Three.js 1인칭 렌더러 + WebSocket 동기화 + 검사/비교 UI
+// main.js v2.0.0 — 《동현의 패딩 찾기》 클라이언트
+// Three.js 1인칭 렌더러 + 실제 물리 패딩 산더미 + 점프/등반 + 조준 하이라이트 + "펑" 이펙트 + VIP 라운지(침대/소파) + WebSocket 동기화
 import * as THREE from '../vendor/three.module.min.js';
 import {
-  VERSION, HALL, JAIL, PILE, PLAYER, PLAYER_COLORS,
-  generateRound, generateLayout, LENGTHS, clamp, insideJail,
+  VERSION, HALL, JAIL, VIP, VIP_STAND, PILE, PAD, PLAYER, PLAYER_COLORS,
+  generateRound, LENGTHS, clamp, insideJail, insideVip, resolveMove, moveBlockedAt,
+  surfaceBelow, highestTopAt, groundBaseAt, canReachPad, isPadCovered, applySwap, PileSim,
 } from './gameShared.js';
-import { buildPaddingMesh, createPaddingMaterial, renderReferencePhoto } from './paddingModel.js';
+import { buildPaddingMesh, createPaddingMaterial, createFabricMaterial, createHighlightMaterial, renderReferencePhoto } from './paddingModel.js';
 import { buildArena, buildEnvironment } from './arena.js';
+import { buildVipRoom } from './vipRoom.js';
 import { createStickman } from './stickman.js';
+import { PuffSystem } from './effects.js';
 import { icon, mountIcons } from './icons.js';
 
 const $ = (id) => document.getElementById(id);
@@ -14,6 +18,8 @@ const urlParams = new URLSearchParams(location.search);
 const IS_TOUCH = (window.matchMedia && matchMedia('(pointer: coarse)').matches) || 'ontouchstart' in window;
 if (IS_TOUCH) document.body.classList.add('touch');
 const nextFrame = () => new Promise((r) => requestAnimationFrame(r));
+const r2 = (v) => Math.round(v * 100) / 100;
+const r3 = (v) => Math.round(v * 1000) / 1000;
 
 mountIcons();
 
@@ -23,8 +29,11 @@ const S = {
   round: null,
   pads: [], padById: new Map(), meshList: [],
   players: new Map(),
-  self: { x: 0, z: 8, yaw: 0, pitch: 0, jailed: false, heldId: null, moving: false },
+  self: { x: 0, y: 0, z: 8, vy: 0, yaw: 0, pitch: 0, grounded: true, jailed: false, heldId: null, pose: null, moving: false },
+  look: { yaw: 0, pitch: 0 },   // 침대/소파에 누워있을 때 시선
+  vip: { leaders: [], maxWins: 0, counts: {} },
   hoverId: null,
+  ctx: null,                    // 현재 상호작용 컨텍스트(눕기/앉기/일어나기)
   inspect: { open: false, padId: null, yaw: 0, pitch: 0, dragging: false, buttonsLocked: false },
   refUrl: null, refSeed: null, refPending: false,
   pointerLocked: false,
@@ -35,22 +44,25 @@ const S = {
   resultShownAt: 0,
   bobPhase: 0,
   frameCount: 0,
+  fxActive: 0,
+  lastVipToast: 0,
 };
 
 // ---------------- Three.js 기본 ----------------
 const FAST = urlParams.get('fast') === '1'; // 저사양/헤드리스 테스트 모드
-const PR = FAST ? 0.5 : Math.min(window.devicePixelRatio || 1, 2);
+const LOD = urlParams.get('lod') || (FAST ? 'low' : 'high');
+const PR = Number(urlParams.get('pr')) || (FAST ? 0.32 : Math.min(window.devicePixelRatio || 1, 2));
 const canvas = $('game-canvas');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: !FAST, powerPreference: 'high-performance' });
 renderer.setPixelRatio(PR);
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.02;
+renderer.toneMappingExposure = 1.04;
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x0b0e14);
-scene.fog = new THREE.Fog(0x0b0e14, 38, 64);
+scene.fog = new THREE.Fog(0x0b0e14, 42, 72);
 scene.environment = buildEnvironment(renderer);
 
 const camera = new THREE.PerspectiveCamera(72, window.innerWidth / window.innerHeight, 0.05, 140);
@@ -58,31 +70,47 @@ camera.rotation.order = 'YXZ';
 scene.add(camera);
 
 const arena = buildArena(scene, renderer);
-const padMaterial = createPaddingMaterial();
+const vipRoom = buildVipRoom(scene);
+// fast(헤드리스 테스트) 모드에서는 가벼운 Lambert 재질로 렌더 부담을 크게 줄인다 (소프트웨어 렌더러 안정화)
+const padMaterial = FAST ? new THREE.MeshLambertMaterial({ vertexColors: true }) : createPaddingMaterial();
+const padHoverMat = FAST ? new THREE.MeshLambertMaterial({ vertexColors: true, emissive: new THREE.Color(0xffa31a), emissiveIntensity: 0.42 }) : createHighlightMaterial();
 const padGroup = new THREE.Group();
 padGroup.name = 'paddings';
 scene.add(padGroup);
+const puff = new PuffSystem(scene);
 
-// 호버 강조 링
-const ringMat = new THREE.MeshBasicMaterial({ color: 0xffd35a, transparent: true, opacity: 0.9, depthTest: false });
-const ringMesh = new THREE.Mesh(new THREE.TorusGeometry(0.46, 0.028, 8, 36), ringMat);
+// 조준 강조 링(패딩 둘레에 금색 링 + 바깥 펄스 링)
+const ringMat = new THREE.MeshBasicMaterial({ color: 0xffd35a, transparent: true, opacity: 0.95, depthTest: false });
+const ringMesh = new THREE.Mesh(new THREE.TorusGeometry(0.52, 0.032, 8, 40), ringMat);
 ringMesh.rotation.x = Math.PI / 2;
 ringMesh.visible = false;
 ringMesh.renderOrder = 20;
 scene.add(ringMesh);
+const ringMat2 = new THREE.MeshBasicMaterial({ color: 0xfff0b0, transparent: true, opacity: 0.75, depthTest: false, blending: THREE.AdditiveBlending });
+const ringMesh2 = new THREE.Mesh(new THREE.TorusGeometry(0.64, 0.016, 6, 40), ringMat2);
+ringMesh2.rotation.x = Math.PI / 2;
+ringMesh2.visible = false;
+ringMesh2.renderOrder = 21;
+scene.add(ringMesh2);
+// 조준된 패딩 위 "다이아몬드" 표식(위에서도 잘 보이게)
+const beaconMat = new THREE.MeshBasicMaterial({ color: 0xffe07a, transparent: true, opacity: 0.9, depthTest: false });
+const beacon = new THREE.Mesh(new THREE.OctahedronGeometry(0.075, 0), beaconMat);
+beacon.visible = false;
+beacon.renderOrder = 22;
+scene.add(beacon);
 
 // ---------------- 검사(비교) 렌더러 ----------------
 let inspectRenderer = null, inspectScene = null, inspectCamera = null, inspectMesh = null;
-const inspectMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.52, metalness: 0.12 });
+const inspectMat = createFabricMaterial();
 function initInspectRenderer() {
   if (inspectRenderer) return;
   inspectRenderer = new THREE.WebGLRenderer({ canvas: $('inspect-canvas'), antialias: !FAST, alpha: true });
   inspectRenderer.setPixelRatio(FAST ? 0.7 : Math.min(window.devicePixelRatio || 1, 2));
   inspectRenderer.outputColorSpace = THREE.SRGBColorSpace;
   inspectRenderer.toneMapping = THREE.ACESFilmicToneMapping;
-  inspectRenderer.toneMappingExposure = 1.08;
+  inspectRenderer.toneMappingExposure = 1.1;
   inspectScene = new THREE.Scene();
-  inspectScene.add(new THREE.HemisphereLight(0xffffff, 0x5a6070, 1.6));
+  inspectScene.add(new THREE.HemisphereLight(0xffffff, 0x5a6070, 1.5));
   const k = new THREE.DirectionalLight(0xfff3e0, 2.8); k.position.set(2.5, 3.2, 4); inspectScene.add(k);
   const r = new THREE.DirectionalLight(0x9fc4ff, 2.0); r.position.set(-3.2, 2.2, -3); inspectScene.add(r);
   const f = new THREE.DirectionalLight(0xffffff, 1.1); f.position.set(-2, 1, 3); inspectScene.add(f);
@@ -106,23 +134,32 @@ function setLoading(text, frac) {
   $('loading-fill').style.width = Math.round(clamp(frac, 0, 1) * 100) + '%';
 }
 function hideLoading() { $('loading').classList.add('hidden'); }
-// ---------------- 라운드 월드(패딩 500개) ----------------
-function computeCovered(paddings, pos) {
-  const n = paddings.length;
-  const covered = new Array(n).fill(false);
+
+// ---------------- 라운드 월드(패딩 800개) ----------------
+function computeExposed(pads, fast = false) {
+  // 바로 위에 다른 패딩이 얹혀 중심을 덮고 있으면 숨김 (서버 집기 판정과 동일 기준)
+  // fast(테스트) 모드에서는 더 엄격히 걸러 메쉬 수를 줄여 렌더 부담을 낮춘다.
+  const tolY = fast ? 0.18 : 0.24;
+  const rad = fast ? 0.34 : 0.19;
+  const r2v = rad * rad;
+  const n = pads.length;
+  const exposed = new Array(n).fill(true);
   for (let i = 0; i < n; i++) {
+    const p = pads[i];
     for (let j = 0; j < n; j++) {
       if (i === j) continue;
-      if (pos[j].y <= pos[i].y + 0.34) continue;
-      const dx = pos[j].x - pos[i].x, dz = pos[j].z - pos[i].z;
-      if (dx * dx + dz * dz < 0.60 * 0.60) { covered[i] = true; break; }
+      const q = pads[j];
+      if (q.y <= p.y + tolY) continue;
+      const dx = q.x - p.x, dz = q.z - p.z;
+      if (dx * dx + dz * dz < r2v) { exposed[i] = false; break; }
     }
   }
-  return covered;
+  return exposed;
 }
 
 function disposePadMesh(pad) {
   if (!pad.mesh) return;
+  if (S.hoverId === pad.id) setHover(null);
   padGroup.remove(pad.mesh);
   pad.mesh.geometry.dispose();
   const k = S.meshList.indexOf(pad.mesh);
@@ -138,7 +175,7 @@ function setPadTransform(pad) {
 
 function buildPadMesh(pad) {
   if (pad.mesh) return;
-  const mesh = buildPaddingMesh(pad.traits, padMaterial);
+  const mesh = buildPaddingMesh(pad.traits, padMaterial, { lod: LOD });
   mesh.userData.padId = pad.id;
   mesh.rotation.order = 'YXZ';
   padGroup.add(mesh);
@@ -146,8 +183,19 @@ function buildPadMesh(pad) {
   S.meshList.push(mesh);
   setPadTransform(pad);
   const s = pad.squash || 0;
-  mesh.scale.set(1 + 0.1 * s, 1 + 0.05 * s, 1 - 0.32 * s);
+  mesh.scale.set(1 + 0.08 * s, 1 + 0.05 * s, 1 - 0.26 * s);
   if (pad.state !== 'pile') mesh.visible = false;
+}
+
+function refreshExposureAround(x, z, radius = 1.0) {
+  // 패딩이 제거/이동하면 주변의 가려져 있던 패딩이 드러날 수 있음 → 메쉬 생성
+  const r2v = radius * radius;
+  for (const p of S.pads) {
+    if (p.mesh || p.state !== 'pile') continue;
+    const dx = p.x - x, dz = p.z - z;
+    if (dx * dx + dz * dz > r2v) continue;
+    if (!isPadCovered(S.pads, p)) buildPadMesh(p);
+  }
 }
 
 function applyPadStates(padStates) {
@@ -168,33 +216,38 @@ async function buildRoundWorld(round, padStates = null, showLoading = true) {
   await nextFrame();
   for (const p of S.pads) disposePadMesh(p);
   S.pads = []; S.padById.clear(); S.meshList = [];
-  S.hoverId = null; ringMesh.visible = false;
+  S.hoverId = null; ringMesh.visible = false; ringMesh2.visible = false; beacon.visible = false;
 
-  const layout = generateLayout(round.seed);
-  const pos = layout.positions;
-  const covered = computeCovered(layout.paddings, pos);
-  S.pads = layout.paddings.map((d, i) => ({
-    id: d.id, code: d.code, traits: d.traits, real: d.real,
-    state: 'pile', heldBy: null,
-    x: pos[i].x, y: pos[i].y, z: pos[i].z, yaw: pos[i].yaw, lie: pos[i].lie, roll: pos[i].roll,
-    mesh: null, squash: 0, targetSquash: 0, needMesh: !covered[i],
-  }));
+  // 특징: 시드로 생성 + 서버가 알려준 swapId 반영 (서버와 100% 동일)
+  const r = generateRound(round.seed);
+  const realIdx = r.paddings.findIndex((p) => p.real);
+  applySwap(r.paddings, round.swapId, realIdx);
+  const positions = round.positions || [];
+  S.pads = r.paddings.map((d, i) => {
+    const q = positions[i] || [0, 0.17, 0, 0, -Math.PI / 2, 0];
+    return {
+      id: d.id, code: d.code, traits: d.traits, real: d.real,
+      state: 'pile', heldBy: null,
+      x: q[0], y: q[1], z: q[2], yaw: q[3], lie: q[4], roll: q[5],
+      mesh: null, squash: 0,
+    };
+  });
   S.padById = new Map(S.pads.map((p) => [p.id, p]));
+  const exposed = computeExposed(S.pads, FAST && LOD === 'low');
   applyPadStates(padStates);
   updateStats();
 
-  const toBuild = S.pads.filter((p) => p.needMesh && p.state === 'pile');
+  const toBuild = S.pads.filter((p, i) => exposed[i] && p.state === 'pile');
   for (let i = 0; i < toBuild.length; i++) {
     buildPadMesh(toBuild[i]);
-    if (i % 90 === 89 || i === toBuild.length - 1) {
-      if (showLoading) setLoading(`패딩 산더미 준비 중… ${i + 1}/${toBuild.length}`, (i + 1) / Math.max(1, toBuild.length));
+    if (i % 36 === 35 || i === toBuild.length - 1) {
+      if (showLoading) setLoading(`패딩 산더미 준비 중… ${i + 1}/${toBuild.length}`, 0.05 + 0.9 * (i + 1) / Math.max(1, toBuild.length));
       await nextFrame();
     }
   }
   S.worldReady = true;
   if (showLoading) hideLoading();
   updateStats();
-  renderLogAll();
   scheduleRefPhoto(round);
 }
 
@@ -221,11 +274,22 @@ function scheduleRefPhoto(round) {
           $('ref-loading').textContent = '참고 사진을 만들 수 없습니다.';
         }
       }
-    } catch (e) {
-      console.warn('ref photo failed', e);
-    }
+    } catch (e) { console.warn('ref photo failed', e); }
     S.refPending = false;
   }, 40);
+}
+
+// ---------------- VIP 권한 헬퍼 ----------------
+function isVipName(name) { return S.vip.leaders.includes(name); }
+function isVipMe() { return !S.self.jailed && isVipName(S.name); }
+function vipText() {
+  if (!S.vip.leaders.length) return '아직 없음';
+  return `${S.vip.leaders.join(', ')} · ${S.vip.maxWins}회`;
+}
+function refreshVipVisuals() {
+  vipRoom.setSign(S.vip, S.players);
+  const el = $('stat-vip');
+  if (el) el.textContent = S.vip.leaders.length ? `${S.vip.leaders.join(', ')} (${S.vip.maxWins})` : '없음';
 }
 
 // ---------------- WebSocket ----------------
@@ -252,6 +316,13 @@ function connect(name) {
   ws.onerror = () => {};
 }
 
+function applySelfSnapshot(p) {
+  S.self.x = p.x; S.self.y = p.y ?? 0; S.self.z = p.z; S.self.yaw = p.yaw; S.self.pitch = 0;
+  S.self.vy = 0; S.self.grounded = true;
+  S.self.jailed = !!p.jailed; S.self.heldId = null; S.self.pose = p.pose || null;
+  S.look.yaw = 0; S.look.pitch = 0;
+}
+
 async function handleMessage(msg) {
   switch (msg.t) {
     case 'welcome': {
@@ -260,17 +331,16 @@ async function handleMessage(msg) {
       S.colorIdx = msg.player.colorIdx;
       S.joined = true;
       S.round = msg.round;
+      if (msg.vip) S.vip = msg.vip;
       S.players.clear();
       for (const p of msg.players) {
-        if (p.id === S.selfId) {
-          S.self.x = p.x; S.self.z = p.z; S.self.yaw = p.yaw; S.self.pitch = 0; S.self.jailed = !!p.jailed; S.self.heldId = null;
-        } else {
-          addRemotePlayer(p);
-        }
+        if (p.id === S.selfId) applySelfSnapshot(p);
+        else addRemotePlayer(p);
       }
       $('screen-join').classList.add('hidden');
       $('hud').classList.remove('hidden');
       updateRoundUI();
+      refreshVipVisuals();
       S.events = msg.events || [];
       renderLogAll();
       await buildRoundWorld(msg.round, msg.padStates, true);
@@ -279,51 +349,78 @@ async function handleMessage(msg) {
     }
     case 'round': {
       S.round = msg.round;
+      if (msg.vip) S.vip = msg.vip;
       closeInspect(true);
       hideResult();
       $('jail-notice').classList.add('hidden');
+      $('pose-hint').classList.add('hidden');
       S.self.heldId = null;
       S.self.jailed = false;
+      S.jailTeleport = false;
+      S.self.pose = null;
+      S.look.yaw = 0; S.look.pitch = 0;
+      S.self.vy = 0; S.self.grounded = true;
       for (const p of msg.players) {
-        if (p.id === S.selfId) { S.self.x = p.x; S.self.z = p.z; S.self.yaw = p.yaw; S.self.pitch = 0; }
+        if (p.id === S.selfId) { S.self.x = p.x; S.self.y = p.y ?? 0; S.self.z = p.z; S.self.yaw = p.yaw; S.self.pitch = 0; }
         else {
           const rp = S.players.get(p.id);
-          if (rp) { rp.tx = p.x; rp.tz = p.z; rp.tyaw = p.yaw; rp.flags = 0; rp.jailed = false; }
+          if (rp) { rp.tx = p.x; rp.ty = p.y ?? 0; rp.tz = p.z; rp.tyaw = p.yaw; rp.flags = 0; rp.jailed = false; rp.pose = null; rp.tpose = 0; }
           else addRemotePlayer(p);
         }
       }
       updateRoundUI();
+      refreshVipVisuals();
       if (msg.event) addEventToLog(msg.event);
-      showBanner(`라운드 #${S.round.no} 시작! 강당에 패딩 500개가 새로 쌓였습니다.`, 'round');
+      showBanner(`라운드 #${S.round.no} 시작! 강당에 패딩 800개가 실제 물리로 새로 쌓였습니다.`, 'round');
       await buildRoundWorld(msg.round, null, true);
       break;
     }
-    case 'players_refresh': break;
+    case 'vip': {
+      const wasVip = isVipMe();
+      S.vip = { leaders: msg.leaders || [], maxWins: msg.maxWins || 0, counts: msg.counts || {} };
+      refreshVipVisuals();
+      const nowVip = isVipMe();
+      if (nowVip && !wasVip && S.joined) {
+        showBanner(`VIP 라운지 이용 자격을 얻었습니다! (${S.vip.maxWins}회 승리) 감옥 옆 VIP 룸으로 오세요.`, 'win', 4200);
+      }
+      updateStats();
+      break;
+    }
     case 'pjoin': {
-      if (msg.id !== S.selfId) addRemotePlayer({ id: msg.id, name: msg.name, colorIdx: msg.colorIdx, x: PILE.x, z: PILE.z + 7, yaw: 0 });
+      if (msg.id !== S.selfId) addRemotePlayer({ id: msg.id, name: msg.name, colorIdx: msg.colorIdx, x: 0, y: 0, z: PILE.radius + 2.6, yaw: 0 });
+      refreshVipVisuals();
       break;
     }
     case 'pleave': {
       const rp = S.players.get(msg.id);
       if (rp) { scene.remove(rp.mesh); S.players.delete(msg.id); }
+      refreshVipVisuals();
       updateStats();
       break;
     }
     case 'ps': {
-      for (const [id, x, z, yaw, flags] of msg.p) {
+      for (const [id, x, y, z, yaw, flags, pose] of msg.p) {
         if (id === S.selfId) {
           S.self.jailed = !!(flags & 2);
+          const posed = S.self.pose != null;
           if (S.self.jailed) {
-            // 감옥에 갇히면 서버 좌표로 스냅
-            if (Math.hypot(x - S.self.x, z - S.self.z) > 0.8) { S.self.x = x; S.self.z = z; S.self.yaw = yaw; }
-          } else if (Math.hypot(x - S.self.x, z - S.self.z) > 4) {
-            S.self.x = x; S.self.z = z;
+            // 감옥에 갇히면 서버 좌표(감옥 안)로 스냅 (텔레포트 직후 1회는 반드시 스냅)
+            if (S.jailTeleport || Math.hypot(x - S.self.x, z - S.self.z) > 0.8 || Math.abs(y - S.self.y) > 0.5) {
+              S.self.x = x; S.self.y = y; S.self.z = z; S.self.yaw = yaw; S.self.vy = 0; S.self.grounded = true;
+              S.jailTeleport = false;
+              S.self.pitch = 0;
+            }
+          } else if (!posed) {
+            // 서버와 큰 차이가 나면 보정 (일상 이동은 클라이언트 예측 우선)
+            const d = Math.hypot(x - S.self.x, z - S.self.z);
+            if (d > 1.6) { S.self.x = x; S.self.z = z; }
+            if (Math.abs(y - S.self.y) > 0.9) { S.self.y = y; S.self.vy = 0; S.self.grounded = !!(flags & 16); }
           }
           continue;
         }
         const rp = S.players.get(id);
         if (!rp) continue;
-        rp.tx = x; rp.tz = z; rp.tyaw = yaw; rp.flags = flags;
+        rp.tx = x; rp.ty = y; rp.tz = z; rp.tyaw = yaw; rp.flags = flags; rp.tpose = pose || 0;
       }
       break;
     }
@@ -331,9 +428,16 @@ async function handleMessage(msg) {
       for (const [id, x, y, z, yaw, lie, roll] of msg.p) {
         const pad = S.padById.get(id);
         if (!pad || pad.state !== 'pile') continue;
+        const movedFar = Math.hypot(x - pad.x, z - pad.z) > 0.05 || Math.abs(y - pad.y) > 0.05;
         pad.x = x; pad.y = y; pad.z = z; pad.yaw = yaw; pad.lie = lie; pad.roll = roll;
-        if (!pad.mesh) buildPadMesh(pad);
+        if (!pad.mesh) {
+          // 드러난 패딩이면 메쉬 생성
+          if (!isPadCovered(S.pads, pad)) buildPadMesh(pad);
+          else continue;
+        }
         setPadTransform(pad);
+        if (movedFar && Math.abs(y - pad.prevY) > 0.15) refreshExposureAround(x, z, 0.9);
+        pad.prevY = y;
       }
       break;
     }
@@ -343,15 +447,24 @@ async function handleMessage(msg) {
       if (msg.state === 'held') {
         pad.state = 'held'; pad.heldBy = msg.by;
         if (pad.mesh) pad.mesh.visible = false;
-        if (pad.id === S.hoverId) S.hoverId = null;
+        if (pad.id === S.hoverId) setHover(null);
         if (msg.by === S.selfId) { S.self.heldId = pad.id; openInspect(pad.id); }
+        refreshExposureAround(pad.x, pad.z, 1.0);
       } else if (msg.state === 'removed') {
+        // "펑!" 폭발 이펙트 (마지막 3D 위치에서)
+        const pos = msg.pos || { x: pad.x, y: pad.y, z: pad.z };
+        const col = pad.traits && pad.traits.color ? null : null;
+        puff.spawn({ x: pos.x, y: Math.max(0.3, pos.y) + 0.1, z: pos.z }, colorForTraits(pad.traits));
+        const dist = Math.hypot(pos.x - S.self.x, pos.z - S.self.z);
+        if (dist < 26) puff.playPuff();
+        refreshExposureAround(pos.x, pos.z, 1.1);
         pad.state = 'removed'; pad.heldBy = null;
-        if (pad.id === S.hoverId) S.hoverId = null;
+        if (pad.id === S.hoverId) setHover(null);
+        if (S.self.heldId === pad.id) S.self.heldId = null;
         disposePadMesh(pad);
       } else if (msg.state === 'pile') {
         pad.state = 'pile'; pad.heldBy = null;
-        if (msg.pos) { Object.assign(pad, msg.pos); }
+        if (msg.pos) { pad.x = msg.pos.x; pad.y = msg.pos.y; pad.z = msg.pos.z; pad.yaw = msg.pos.yaw; pad.lie = msg.pos.lie; pad.roll = msg.pos.roll; }
         if (!pad.mesh) buildPadMesh(pad);
         if (pad.mesh) pad.mesh.visible = true;
         setPadTransform(pad);
@@ -360,16 +473,35 @@ async function handleMessage(msg) {
       break;
     }
     case 'holding': {
-      // inspect는 'pad' 이벤트에서 열리지만, 안전하게 보장
       if (!S.inspect.open || S.inspect.padId !== msg.id) openInspect(msg.id);
       break;
     }
     case 'released': {
+      // ★ 핵심 버그 수정: 버리기/선택 후 클라이언트의 heldId 를 반드시 해제 (다음 패딩 집기 가능)
+      S.self.heldId = null;
+      lockInspectButtons(false);
       closeInspect(true);
+      break;
+    }
+    case 'poseSet': {
+      S.self.pose = msg.pose || null;
+      S.look.yaw = 0; S.look.pitch = 0;
+      if (S.self.pose) {
+        closeInspect(true);
+        $('pose-hint').classList.remove('hidden');
+        if (S.self.pose === 'bed') $('pose-hint').textContent = '🛏 침대에 누워 강당을 감상 중 — 일어나기: E / [일어나기]';
+        else $('pose-hint').textContent = '🛋 소파에 앉아 강당을 감상 중 — 일어나기: E / [일어나기]';
+      } else {
+        $('pose-hint').classList.add('hidden');
+      }
       break;
     }
     case 'youJailed': {
       S.self.jailed = true;
+      S.jailTeleport = true; // 서버 좌표(감옥 안)가 도착할 때까지 이동 입력을 잠시 막아 튕김 방지
+      S.self.heldId = null;
+      S.self.pose = null;
+      $('pose-hint').classList.add('hidden');
       closeInspect(true);
       $('jail-notice').classList.remove('hidden');
       updateStats();
@@ -384,6 +516,8 @@ async function handleMessage(msg) {
       S.round.phase = msg.result.type === 'win' ? 'won' : 'failed';
       S.round.result = msg.result;
       S.round.endsAt = msg.result.endsAt;
+      S.self.heldId = null; S.self.pose = null;
+      $('pose-hint').classList.add('hidden');
       closeInspect(true);
       showResult(msg.result);
       updateRoundUI();
@@ -398,6 +532,7 @@ async function handleMessage(msg) {
       if (ev.kind === 'jail') showBanner(ev.text, 'jail', 3600);
       else if (ev.kind === 'win') showBanner(ev.text, 'win', 3600);
       else if (ev.kind === 'fail') showBanner(ev.text, 'fail', 3600);
+      else if (ev.kind === 'vip') showBanner(ev.text, 'win', 3800);
       break;
     }
     case 'notice': {
@@ -409,17 +544,30 @@ async function handleMessage(msg) {
   }
 }
 
+function colorForTraits(traits) {
+  if (!traits) return '#2a2f3a';
+  const map = {
+    black: '#22242a', navy: '#1b2740', charcoal: '#3b3f45', khaki: '#7b7257', burgundy: '#6a1f2b',
+    white: '#e8e4da', beige: '#d3c5a9', olive: '#4c5836', gray: '#8b9097', brown: '#5c3f2c', sky: '#7ea8cc', red: '#a52b25',
+  };
+  return map[traits.color] || '#2a2f3a';
+}
+
 function addRemotePlayer(p) {
   const color = (PLAYER_COLORS[p.colorIdx % PLAYER_COLORS.length] || PLAYER_COLORS[0]).hex;
   const mesh = createStickman(color, p.name);
-  mesh.position.set(p.x, 0, p.z);
+  const y0 = p.y ?? 0;
+  mesh.position.set(p.x, y0, p.z);
+  mesh.userData.baseY = y0;
   mesh.rotation.y = (p.yaw || 0) + Math.PI;
   scene.add(mesh);
-  S.players.set(p.id, {
+  const rp = {
     id: p.id, name: p.name, colorIdx: p.colorIdx, color,
-    x: p.x, z: p.z, yaw: p.yaw || 0, tx: p.x, tz: p.z, tyaw: p.yaw || 0,
-    flags: 0, jailed: !!p.jailed, held: !!p.held, mesh, speed: 0,
-  });
+    x: p.x, y: y0, z: p.z, yaw: p.yaw || 0, tx: p.x, ty: y0, tz: p.z, tyaw: p.yaw || 0,
+    flags: 0, jailed: !!p.jailed, held: !!p.held, pose: null, tpose: p.pose === 'bed' ? 1 : p.pose === 'sofa' ? 2 : 0,
+    mesh, speed: 0,
+  };
+  S.players.set(p.id, rp);
   updateStats();
 }
 
@@ -464,13 +612,16 @@ function showBanner(text, kind = '', ms = 3200) {
   clearTimeout(bannerTimer);
   bannerTimer = setTimeout(() => b.classList.add('hidden'), ms);
 }
-let toastTimer = 0;
+let toastTimer = 0, lastToastText = '', lastToastAt = 0;
 function showToast(text) {
+  const now = performance.now();
+  if (text === lastToastText && now - lastToastAt < 1200) return;
+  lastToastText = text; lastToastAt = now;
   const t = $('toast');
   t.textContent = text;
   t.classList.remove('hidden');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.add('hidden'), 2400);
+  toastTimer = setTimeout(() => t.classList.add('hidden'), 2600);
 }
 
 function countLeft() {
@@ -485,6 +636,8 @@ function updateStats() {
   for (const pl of S.players.values()) if (pl.flags & 2 || pl.jailed) jailed++;
   $('stat-jail').textContent = String(jailed);
   $('panel-round').textContent = S.round ? `라운드 #${S.round.no}` : '';
+  const el = $('stat-vip');
+  if (el) el.textContent = S.vip.leaders.length ? `${S.vip.leaders.join(', ')} (${S.vip.maxWins})` : '없음';
 }
 function updateRoundUI() {
   if (!S.round) return;
@@ -532,10 +685,11 @@ function openInspect(id) {
   $('inspect').classList.remove('hidden');
   $('crosshair').classList.add('hidden');
   $('prompt').classList.add('hidden');
+  $('aim-label').classList.add('hidden');
+  setHover(null);
   lockInspectButtons(false);
   if (S.round && !S.refUrl) scheduleRefPhoto(S.round);
   resizeInspect();
-  // 모바일에서 사이드 패널 열려 있으면 닫기
   $('side-panel').classList.remove('open');
 }
 function closeInspect(silent = false) {
@@ -545,7 +699,6 @@ function closeInspect(silent = false) {
   S.inspect.dragging = false;
   $('inspect').classList.add('hidden');
   $('crosshair').classList.remove('hidden');
-  if (S.self && S.self.heldId == null) { /* nothing */ }
 }
 function lockInspectButtons(locked) {
   S.inspect.buttonsLocked = locked;
@@ -593,12 +746,17 @@ window.addEventListener('keydown', (e) => {
     if (e.code === 'Escape') document.activeElement.blur();
     return;
   }
+  if (e.code === 'Space') e.preventDefault();
   S.keys[e.code] = true;
-  if (e.code === 'KeyF' || e.code === 'KeyE') { e.preventDefault(); tryGrabCenter(); }
+  if (e.repeat) return;
+  if (e.code === 'Space') requestJump();
+  if (e.code === 'KeyF' || e.code === 'KeyE') { e.preventDefault(); tryGrab(); }
   if (e.code === 'KeyL') togglePointerLock();
 });
 window.addEventListener('keyup', (e) => { S.keys[e.code] = false; });
 window.addEventListener('blur', () => { S.keys = {}; });
+// 첫 사용자 제스처에 오디오 준비
+window.addEventListener('pointerdown', () => { puff.ensureAudio(); }, { once: false });
 
 function togglePointerLock() {
   if (IS_TOUCH) return;
@@ -628,8 +786,13 @@ canvas.addEventListener('pointermove', (e) => {
   }
   if (S.pointerLocked) {
     if (!S.inspect.open) {
-      S.self.yaw -= (e.movementX || 0) * 0.0022;
-      S.self.pitch = clamp(S.self.pitch - (e.movementY || 0) * 0.0022, -1.35, 1.35);
+      if (S.self.pose) {
+        S.look.yaw = clamp(S.look.yaw - (e.movementX || 0) * 0.0022, -0.95, 0.95);
+        S.look.pitch = clamp(S.look.pitch - (e.movementY || 0) * 0.0022, -0.55, 0.45);
+      } else {
+        S.self.yaw -= (e.movementX || 0) * 0.0022;
+        S.self.pitch = clamp(S.self.pitch - (e.movementY || 0) * 0.0022, -1.35, 1.35);
+      }
     }
     return;
   }
@@ -639,26 +802,35 @@ canvas.addEventListener('pointermove', (e) => {
   drag.moved += Math.abs(dx) + Math.abs(dy);
   if (!S.inspect.open) {
     const sens = e.pointerType === 'mouse' ? 0.0026 : 0.0042;
-    S.self.yaw -= dx * sens;
-    S.self.pitch = clamp(S.self.pitch - dy * sens, -1.35, 1.35);
+    if (S.self.pose) {
+      S.look.yaw = clamp(S.look.yaw - dx * sens * 1.1, -0.95, 0.95);
+      S.look.pitch = clamp(S.look.pitch - dy * sens * 1.1, -0.55, 0.45);
+    } else {
+      S.self.yaw -= dx * sens;
+      S.self.pitch = clamp(S.self.pitch - dy * sens, -1.35, 1.35);
+    }
   }
 });
 function endDrag(e) {
-  if (S.pointerLocked) { if (e && e.button === 0) tryGrabCenter(); return; }
+  if (S.pointerLocked) { if (e && e.button === 0) tryGrab(); return; }
   if (!drag || !e || e.pointerId !== drag.id) return;
   const dur = performance.now() - drag.t;
-  const isClick = drag.moved < 9 && dur < 450;
+  const isClick = drag.moved < 12 && dur < 480;
   drag = null;
   if (e.type === 'pointercancel' || S.inspect.open) return;
-  if (isClick) {
-    if (e.pointerType === 'mouse') {
-      const ndc = { x: (e.clientX / window.innerWidth) * 2 - 1, y: -(e.clientY / window.innerHeight) * 2 + 1 };
-      const pad = rayPick(ndc.x, ndc.y);
-      if (pad) requestPick(pad.id);
-    } else {
-      // 모바일 탭: 화면 중앙(조준점) 기준으로 집기
-      tryGrabCenter();
-    }
+  if (!isClick) return;
+  if (S.self.pose) { doPose(null); return; }
+  const ndc = { x: (e.clientX / window.innerWidth) * 2 - 1, y: -(e.clientY / window.innerHeight) * 2 + 1 };
+  const pad = findAimPad(ndc.x, ndc.y);
+  if (pad) { requestPick(pad.id); return; }
+  if (e.pointerType === 'mouse') {
+    // 마우스 클릭이 패딩이 아니면: 가까운 침대/소파 상호작용
+    if (S.ctx && S.ctx.action !== 'stand') doPose(S.ctx.pose);
+  } else {
+    // 모바일 탭: 중앙 조준(패딩) 또는 상호작용
+    const cp = findAimPad(0, 0);
+    if (cp) requestPick(cp.id);
+    else if (S.ctx && S.ctx.action !== 'stand') doPose(S.ctx.pose);
   }
 }
 canvas.addEventListener('pointerup', endDrag);
@@ -666,18 +838,19 @@ canvas.addEventListener('pointercancel', endDrag);
 canvas.addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse') S.mouseNDC.inside = false; });
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
-// ---------------- 모바일 조이스틱 ----------------
+// ---------------- 모바일 조이스틱 / 버튼 ----------------
 (function bindJoystick() {
   const zone = $('joystick');
   const base = $('joy-base');
   const knob = $('joy-knob');
-  const R = 42;
+  let R = 62;
   let id = null, cx = 0, cy = 0;
   const reset = () => { id = null; S.joy.active = false; S.joy.x = 0; S.joy.y = 0; knob.style.transform = 'translate(0,0)'; };
   zone.addEventListener('pointerdown', (e) => {
     if (id != null) return;
     const r = base.getBoundingClientRect();
     cx = r.left + r.width / 2; cy = r.top + r.height / 2;
+    R = Math.max(40, r.width / 2 - 32);
     id = e.pointerId; S.joy.active = true;
     try { zone.setPointerCapture(e.pointerId); } catch (_) {}
     moveJoy(e);
@@ -695,35 +868,120 @@ canvas.addEventListener('contextmenu', (e) => e.preventDefault());
   zone.addEventListener('pointerup', (e) => { if (e.pointerId === id) reset(); });
   zone.addEventListener('pointercancel', (e) => { if (e.pointerId === id) reset(); });
 })();
-$('btn-grab').addEventListener('click', (e) => { e.preventDefault(); tryGrabCenter(); });
+$('btn-grab').addEventListener('click', (e) => { e.preventDefault(); tryGrab(); });
+$('btn-jump').addEventListener('click', (e) => { e.preventDefault(); requestJump(); });
+$('btn-action').addEventListener('click', (e) => {
+  e.preventDefault();
+  if (!S.ctx) return;
+  doPose(S.ctx.action === 'stand' ? null : S.ctx.pose);
+});
 
-// ---------------- 무브/집기 ----------------
+// ---------------- 조준(레이캐스트 + 화면 근접 스냅) ----------------
 const raycaster = new THREE.Raycaster();
-function rayPick(ndcX, ndcY) {
-  if (!S.meshList.length) return null;
-  raycaster.setFromCamera({ x: ndcX, y: ndcY }, camera);
-  const hits = raycaster.intersectObjects(S.meshList, false);
-  for (const h of hits) {
-    if (!h.object.visible) continue;
-    const pad = S.padById.get(h.object.userData.padId);
-    if (!pad || pad.state !== 'pile') continue;
-    const d = Math.hypot(pad.x - S.self.x, pad.y - (PLAYER.eye - 0.15), pad.z - S.self.z);
-    if (d <= PLAYER.reach + 0.35) return pad;
-    return null; // 가장 가까운 패딩이 너무 멀면
+const _v = new THREE.Vector3();
+function aimNdc() {
+  if (IS_TOUCH || S.pointerLocked) return { x: 0, y: 0 };
+  if (S.mouseNDC.inside) return { x: S.mouseNDC.x, y: S.mouseNDC.y };
+  return { x: 0, y: 0 };
+}
+function findAimPad(ndcX, ndcY) {
+  const self = S.self;
+  if (!S.pads.length) return null;
+  const chestY = self.y + 1.15;
+  const cand = [];
+  for (const pad of S.pads) {
+    if (pad.state !== 'pile') continue;
+    const dx = pad.x - self.x, dz = pad.z - self.z;
+    const hd = Math.max(0, Math.hypot(dx, dz) - PAD.r * 0.7);
+    const vd = Math.max(0, Math.abs(pad.y - chestY) - 0.45);
+    if (Math.hypot(hd, vd) > PLAYER.reach + 0.4) continue;
+    cand.push(pad);
   }
+  if (!cand.length) return null;
+  // 1) 정확한 레이캐스트 (조준선이 실제로 패딩 메쉬를 맞히면 즉시 선택)
+  raycaster.setFromCamera({ x: ndcX, y: ndcY }, camera);
+  const meshes = [];
+  for (const p of cand) if (p.mesh && p.mesh.visible) meshes.push(p.mesh);
+  const hits = meshes.length ? raycaster.intersectObjects(meshes, false) : [];
+  for (const h of hits) {
+    const p = S.padById.get(h.object.userData.padId);
+    if (p && p.state === 'pile' && canReachPad(self.x, self.y, self.z, p)) return p;
+  }
+  // 2) 화면상 근접 스냅: 패딩 중심이 조준점 근처에 있으면 보정 선택 (움직이거나 쌓인 패딩도 쉽게 집히게)
+  const maxDist = IS_TOUCH ? 0.14 : 0.11;
+  let best = null, bestScore = 1e9;
+  for (const p of cand) {
+    if (isPadCovered(S.pads, p)) continue;
+    _v.set(p.x, p.y, p.z).project(camera);
+    if (_v.z < -1 || _v.z > 1) continue;
+    const ddx = _v.x - ndcX, ddy = _v.y - ndcY;
+    const dist = Math.hypot(ddx, ddy);
+    if (dist > maxDist) continue;
+    if (!canReachPad(self.x, self.y, self.z, p)) continue;
+    const world = Math.hypot(p.x - self.x, p.y - chestY, p.z - self.z);
+    const score = dist * 14 + world * 0.22;
+    if (score < bestScore) { bestScore = score; best = p; }
+  }
+  return best;
+}
+
+function setHover(id) {
+  if (S.hoverId === id) return;
+  const old = S.hoverId != null ? S.padById.get(S.hoverId) : null;
+  if (old && old.mesh) old.mesh.material = padMaterial;
+  S.hoverId = id;
+  const np = id != null ? S.padById.get(id) : null;
+  if (np && np.mesh) np.mesh.material = padHoverMat;
+}
+
+// 침대/소파 상호작용 컨텍스트 (VIP 전용)
+function computePoseContext() {
+  if (!S.joined || S.self.jailed || !S.round || S.round.phase !== 'playing') return null;
+  if (S.self.pose) return { action: 'stand', pose: null, label: '일어나기', icon: 'jump' };
+  if (!isVipMe()) return null;
+  if (!insideVip(S.self.x, S.self.z, 0.3)) return null;
+  const b = VIP.bed, s = VIP.sofa;
+  const dB = Math.hypot(S.self.x - b.x, S.self.z - b.z);
+  const dS = Math.hypot(S.self.x - s.x, S.self.z - s.z);
+  // 바라보는 방향과 가까운 쪽 우선
+  const fx = -Math.sin(S.self.yaw), fz = -Math.cos(S.self.yaw);
+  const aimB = (fx * (b.x - S.self.x) + fz * (b.z - S.self.z)) / Math.max(0.3, dB);
+  const aimS = (fx * (s.x - S.self.x) + fz * (s.z - S.self.z)) / Math.max(0.3, dS);
+  const okB = dB < 2.4, okS = dS < 2.3;
+  if (okB && (!okS || aimB >= aimS)) return { action: 'bed', pose: 'bed', label: '눕기', icon: 'bed' };
+  if (okS) return { action: 'sofa', pose: 'sofa', label: '앉기', icon: 'sofa' };
   return null;
 }
-function tryGrabCenter() {
-  if (!S.joined || S.inspect.open || !S.round || S.round.phase !== 'playing' || S.self.jailed || S.self.heldId != null) return;
-  const pad = rayPick(0, 0);
-  if (pad) requestPick(pad.id);
-  else showToast('화면 중앙에 가까운 패딩이 없습니다. 패딩을 바라보고 눌러주세요.');
+
+function tryGrab() {
+  if (!S.joined || S.inspect.open) return;
+  if (S.self.pose) { doPose(null); return; }
+  if (!S.round || S.round.phase !== 'playing') return;
+  if (S.self.jailed) { showToast('감옥에 갇혀 있는 동안에는 패딩을 집을 수 없습니다.'); return; }
+  if (S.self.heldId != null) return;
+  const ndc = IS_TOUCH ? { x: 0, y: 0 } : aimNdc();
+  const pad = findAimPad(ndc.x, ndc.y);
+  if (pad) { requestPick(pad.id); return; }
+  if (S.ctx && S.ctx.action !== 'stand') { doPose(S.ctx.pose); return; }
+  showToast('조준된 패딩이 없습니다. 패딩을 바라보고 눌러주세요.');
 }
 function requestPick(id) {
   if (!S.round || S.round.phase !== 'playing') return;
   if (S.self.jailed) { showToast('감옥에 갇혀 있는 동안에는 패딩을 집을 수 없습니다.'); return; }
+  if (S.self.pose) return;
   if (S.self.heldId != null) return;
   send({ t: 'pick', id });
+}
+function requestJump() {
+  if (!S.joined || S.inspect.open || S.self.pose || S.self.jailed) return;
+  if (!S.self.grounded) return;
+  S.self.vy = PLAYER.jumpVel;
+  S.self.grounded = false;
+  send({ t: 'jump' });
+}
+function doPose(pose) {
+  if (!S.joined) return;
+  send({ t: 'pose', pose });
 }
 
 // ---------------- 채팅 ----------------
@@ -745,34 +1003,59 @@ $('join-form').addEventListener('submit', (e) => {
   $('join-form').querySelector('button').disabled = true;
   connect(name);
 });
-// URL ?name= 프리필
 if (urlParams.get('name')) $('nickname').value = urlParams.get('name').slice(0, 12);
 
-// ---------------- 이동/충돌 ----------------
-function constrainSelf(nx, nz) {
+// ---------------- 이동/물리 (서버와 동일 규칙) ----------------
+let vipBlockToastAt = 0;
+function stepSelfHorizontal(nx, nz) {
   const self = S.self;
-  if (self.jailed) {
-    return { x: clamp(nx, JAIL.minX + 0.45, JAIL.maxX - 0.45), z: clamp(nz, JAIL.minZ + 0.45, JAIL.maxZ - 0.45) };
+  const vipOk = isVipMe();
+  const res = resolveMove(self.x, self.z, nx, nz, { jailed: self.jailed, vipAllowed: vipOk });
+  // VIP 차단 안내
+  if (!self.jailed && !vipOk && insideVip(nx, nz, 0.4)) {
+    const now = performance.now();
+    if (now - vipBlockToastAt > 1800) {
+      vipBlockToastAt = now;
+      showToast(`최다 패딩 발견자(현재 1등: ${S.vip.leaders.length ? S.vip.leaders.join(', ') : '없음'} · ${S.vip.maxWins}회) 전용 VIP 공간입니다.`);
+    }
   }
-  nx = clamp(nx, HALL.minX + 0.5, HALL.maxX - 0.5);
-  nz = clamp(nz, HALL.minZ + 0.5, HALL.maxZ - 0.5);
-  if (nx > JAIL.minX - 0.45 && nx < JAIL.maxX + 0.45 && nz > JAIL.minZ - 0.45 && nz < JAIL.maxZ + 0.45) {
-    return { x: self.x, z: self.z };
+  let x = res.x, z = res.z;
+  // 패딩 단차/벽 (걸어서는 stepUp 까지, 공중에서는 점프로 올라탈 수 있게)
+  if (!self.jailed) {
+    const can = (tx, tz) => !moveBlockedAt(S.pads, tx, tz, self.y, self.grounded);
+    if (!can(x, z)) {
+      if (can(x, self.z)) z = self.z;
+      else if (can(self.x, z)) x = self.x;
+      else { x = self.x; z = self.z; }
+    }
   }
-  const rx = nx - PILE.x, rz = nz - PILE.z;
-  const rd = Math.hypot(rx, rz);
-  if (rd < PILE.blockRadius) {
-    if (rd < 0.01) return { x: PILE.x + PILE.blockRadius, z: PILE.z };
-    return { x: PILE.x + (rx / rd) * PILE.blockRadius, z: PILE.z + (rz / rd) * PILE.blockRadius };
+  self.x = x; self.z = z;
+}
+
+function updateSelfVertical(dt) {
+  const self = S.self;
+  const pads = S.pads;
+  const base = groundBaseAt(self.x, self.z);
+  if (self.grounded) {
+    const gh = Math.max(base, surfaceBelow(pads, self.x, self.z, self.y + PLAYER.stepUp));
+    if (gh > self.y + 0.001) self.y = gh;
+    else if (self.y - gh > 0.38) { self.grounded = false; self.vy = 0; }
+    else self.y = gh;
   }
-  return { x: nx, z: nz };
+  if (!self.grounded) {
+    self.vy -= PLAYER.gravity * dt;
+    self.y += self.vy * dt;
+    const land = Math.max(base, surfaceBelow(pads, self.x, self.z, self.y + 0.34));
+    if (self.vy <= 0 && self.y <= land) { self.y = land; self.vy = 0; self.grounded = true; }
+    if (self.y > 7.0) { self.y = 7.0; if (self.vy > 0) self.vy = 0; }
+  }
 }
 
 let moveAccum = 0;
 function updateSelfMovement(dt) {
   const self = S.self;
   let f = 0, r = 0;
-  if (!S.inspect.open && S.joined) {
+  if (!S.inspect.open && S.joined && !self.pose && !S.jailTeleport) {
     const k = S.keys;
     if (k.KeyW || k.ArrowUp) f += 1;
     if (k.KeyS || k.ArrowDown) f -= 1;
@@ -786,21 +1069,21 @@ function updateSelfMovement(dt) {
   if (mag > 0.08) {
     const nf = f / Math.max(1, mag), nr = r / Math.max(1, mag);
     const sy = Math.sin(self.yaw), cy = Math.cos(self.yaw);
-    // 전방 = (-sin yaw, -cos yaw), 오른쪽 = (cos yaw, -sin yaw)
     const fx = -sy, fz = -cy, rx = cy, rz = -sy;
     const vx = fx * nf + rx * nr, vz = fz * nf + rz * nr;
     const step = PLAYER.speed * dt * Math.min(1, mag);
-    const c = constrainSelf(self.x + vx * step, self.z + vz * step);
-    if (Math.abs(c.x - self.x) > 1e-5 || Math.abs(c.z - self.z) > 1e-5) moving = true;
-    self.x = c.x; self.z = c.z;
+    const ox = self.x, oz = self.z;
+    stepSelfHorizontal(self.x + vx * step, self.z + vz * step);
+    if (Math.abs(self.x - ox) > 1e-5 || Math.abs(self.z - oz) > 1e-5) moving = true;
   }
-  self.moving = moving;
+  self.moving = moving && !self.pose;
+  if (!self.pose) updateSelfVertical(dt);
   moveAccum += dt;
   if (moveAccum >= 0.05 && S.joined) {
     moveAccum = 0;
-    send({ t: 'move', x: Math.round(self.x * 1000) / 1000, z: Math.round(self.z * 1000) / 1000, yaw: Math.round(self.yaw * 1000) / 1000, moving });
+    if (self.pose) send({ t: 'move', x: r2(self.x), z: r2(self.z), yaw: r3(self.yaw), moving: false });
+    else send({ t: 'move', x: r3(self.x), z: r3(self.z), yaw: r3(self.yaw), moving: self.moving });
   }
-  // 헤드 밥
   const spd = moving ? Math.min(1, mag) : 0;
   S.bobPhase += dt * (7.5 + spd * 2.5) * (spd > 0 ? 1 : 0);
   return spd;
@@ -808,33 +1091,52 @@ function updateSelfMovement(dt) {
 
 // ---------------- 프레임 루프 ----------------
 let lastT = performance.now();
-let hoverTick = 0;
 function frame(now) {
   requestAnimationFrame(frame);
-  const dt = Math.min(0.05, (now - lastT) / 1000 || 0.016);
+  const rawDt = Math.min(0.30, (now - lastT) / 1000 || 0.016);
   lastT = now;
+  const dt = Math.min(0.06, rawDt);
   S.frameCount++;
 
-  // ---- 내 이동 ----
-  const spd = updateSelfMovement(dt);
+  // ---- 내 이동/물리 (느린 렌더러에서도 실시간에 가깝게: 서브스텝으로 나눠 적분) ----
+  let spd = 0;
   if (S.joined) {
-    const eyeY = PLAYER.eye + Math.sin(S.bobPhase) * 0.035 * spd;
-    camera.position.set(S.self.x, eyeY, S.self.z);
-    camera.rotation.y = S.self.yaw;
-    camera.rotation.x = S.self.pitch;
+    const steps = Math.max(1, Math.min(8, Math.ceil(rawDt / 0.045)));
+    const sdt = rawDt / steps;
+    for (let i = 0; i < steps; i++) spd = updateSelfMovement(sdt);
+  }
+  // ---- 내 카메라 ----
+  if (S.joined) {
+    const self = S.self;
+    if (self.pose === 'bed') {
+      const b = VIP.bed;
+      camera.position.set(b.x + Math.sin(S.look.yaw) * 0.10, b.topY + 0.44, b.z + 0.60);
+      camera.rotation.y = S.look.yaw;
+      camera.rotation.x = -0.07 + S.look.pitch;
+    } else if (self.pose === 'sofa') {
+      const s = VIP.sofa;
+      camera.position.set(s.x, VIP.floorY + 1.20, s.z + 0.08);
+      camera.rotation.y = S.look.yaw;
+      camera.rotation.x = -0.05 + S.look.pitch;
+    } else {
+      const eyeY = self.y + PLAYER.eye + Math.sin(S.bobPhase) * 0.035 * spd;
+      camera.position.set(self.x, eyeY, self.z);
+      camera.rotation.y = self.yaw;
+      camera.rotation.x = self.pitch;
+    }
   } else {
-    // 입장 화면 배경: 천천히 도는 시네마틱 카메라
     const t = now / 1000;
     const a = Math.sin(t * 0.08) * 0.5;
-    camera.position.set(PILE.x + Math.sin(a) * 10.5, 4.6, PILE.z + Math.cos(a) * 10.5);
+    camera.position.set(PILE.x + Math.sin(a) * 11.5, 5.0, PILE.z + Math.cos(a) * 11.5);
     camera.rotation.y = a; camera.rotation.x = -0.24;
   }
 
   // ---- 원격 플레이어 ----
   for (const rp of S.players.values()) {
     const k = 1 - Math.exp(-dt * 14);
-    const px = rp.x, pz = rp.z;
+    const px = rp.x, py = rp.y, pz = rp.z;
     rp.x += (rp.tx - rp.x) * k;
+    rp.y += (rp.ty - rp.y) * k;
     rp.z += (rp.tz - rp.z) * k;
     let dy = rp.tyaw - rp.yaw;
     while (dy > Math.PI) dy -= Math.PI * 2;
@@ -844,43 +1146,38 @@ function frame(now) {
     rp.speed += (inst - rp.speed) * Math.min(1, dt * 8);
     rp.jailed = !!(rp.flags & 2);
     rp.held = !!(rp.flags & 4);
-    rp.mesh.position.x = rp.x;
-    rp.mesh.position.z = rp.z;
-    rp.mesh.rotation.y = rp.yaw + Math.PI;
-    if (rp.mesh.userData.updateStick) rp.mesh.userData.updateStick(dt, rp.speed);
+    const poseName = rp.tpose === 1 ? 'bed' : rp.tpose === 2 ? 'sofa' : null;
+    if (rp.pose !== poseName) { rp.pose = poseName; if (rp.mesh.userData.setPose) rp.mesh.userData.setPose(poseName); }
+    if (!poseName) {
+      rp.mesh.position.x = rp.x;
+      rp.mesh.position.z = rp.z;
+      rp.mesh.userData.baseY = rp.y;
+      rp.mesh.rotation.y = rp.yaw + Math.PI;
+    }
+    if (rp.mesh.userData.updateStick) rp.mesh.userData.updateStick(dt, rp.speed, { air: !(rp.flags & 16) });
   }
 
-  // ---- 눌림(찌그러짐) 스케일: 플레이어가 가까이 가면 패딩이 눌림 ----
+  // ---- 조준/하이라이트/상호작용 프롬프트 ----
+  updateAimUI(now);
+
+  // ---- VIP 자동문 & 배리어 ----
+  {
+    let openTarget = 0;
+    const nearDoor = (x, z) => Math.hypot(x - VIP.doorX, z - VIP.doorZ) < 2.6 && !insideVip(x, z, 0.1);
+    if (S.joined && isVipMe() && nearDoor(S.self.x, S.self.z)) openTarget = 1;
+    for (const rp of S.players.values()) {
+      if ((rp.flags & 2) === 0 && (rp.flags & 8) && nearDoor(rp.x, rp.z)) openTarget = 1;
+    }
+    const denied = (S.joined && !isVipMe() && nearDoor(S.self.x, S.self.z)) ? 1 : 0;
+    vipRoom.updateDoor(dt, openTarget, denied);
+  }
+
+  // ---- 눌림(찌그러짐) 스케일: 플레이어가 패딩을 밟거나 가까이 가면 눌림 ----
   if (S.worldReady) updateSquash(dt);
 
-  // ---- 호버 강조 ----
-  if (S.joined && S.round && S.round.phase === 'playing' && !S.inspect.open && !S.self.jailed && S.self.heldId == null) {
-    hoverTick++;
-    if (hoverTick % 2 === 0) {
-      const ndc = (IS_TOUCH || S.pointerLocked) ? { x: 0, y: 0 } : (S.mouseNDC.inside ? S.mouseNDC : { x: 0, y: 0 });
-      const pad = rayPick(ndc.x, ndc.y);
-      S.hoverId = pad ? pad.id : null;
-    }
-    const hp = S.hoverId != null ? S.padById.get(S.hoverId) : null;
-    if (hp && hp.state === 'pile') {
-      ringMesh.visible = true;
-      ringMesh.position.set(hp.x, hp.y + 0.32, hp.z);
-      const pulse = 1 + Math.sin(now * 0.006) * 0.08;
-      ringMesh.scale.setScalar(pulse);
-      $('crosshair').classList.add('hover');
-      const pr = $('prompt');
-      pr.classList.remove('hidden');
-      pr.innerHTML = `${icon('target', 16)}<span>${IS_TOUCH ? '패딩을 탭하거나 [집기] 버튼 — 이 패딩 집기' : '클릭 또는 F — 이 패딩 집기'}</span>`;
-    } else {
-      ringMesh.visible = false;
-      $('crosshair').classList.remove('hover');
-      $('prompt').classList.add('hidden');
-    }
-  } else {
-    ringMesh.visible = false;
-    $('crosshair').classList.remove('hover');
-    $('prompt').classList.add('hidden');
-  }
+  // ---- 폭발 이펙트 ----
+  puff.update(dt);
+  S.fxActive = puff.activeCount();
 
   // ---- 검사 오버레이 렌더 ----
   if (S.inspect.open && inspectRenderer && inspectMesh) {
@@ -891,10 +1188,8 @@ function frame(now) {
     inspectRenderer.render(inspectScene, inspectCamera);
   }
 
-  // ---- 통계 주기 갱신 (감옥/접속 인원 동기화) ----
   if (S.frameCount % 45 === 0 && S.joined) updateStats();
 
-  // ---- 결과 카운트다운 ----
   if (S.resultEndsAt) {
     const left = Math.max(0, Math.ceil((S.resultEndsAt - Date.now()) / 1000));
     const el = $('result-countdown');
@@ -905,34 +1200,83 @@ function frame(now) {
 }
 requestAnimationFrame(frame);
 
-// ---------------- 눌림 스케일 ----------------
-const nearPadSet = new Set();
+// ---------------- 조준 UI 업데이트 ----------------
+function updateAimUI(now) {
+  const self = S.self;
+  const active = S.joined && S.round && S.round.phase === 'playing' && !S.inspect.open && !self.jailed && self.heldId == null && !self.pose;
+  let pad = null;
+  if (active) {
+    const ndc = aimNdc();
+    pad = findAimPad(ndc.x, ndc.y);
+  }
+  setHover(pad ? pad.id : null);
+  const ctx = computePoseContext();
+  S.ctx = ctx;
+  const cross = $('crosshair');
+  const aimEl = $('aim-label');
+  const promptEl = $('prompt');
+  const actionBtn = $('btn-action');
+
+  if (pad) {
+    const py = pad.y + 0.05;
+    ringMesh.visible = true; ringMesh2.visible = true; beacon.visible = true;
+    ringMesh.position.set(pad.x, py, pad.z);
+    ringMesh2.position.set(pad.x, py, pad.z);
+    const pulse = 1 + Math.sin(now * 0.006) * 0.07;
+    ringMesh.scale.setScalar(pulse);
+    ringMesh2.scale.setScalar(1.02 + Math.sin(now * 0.004 + 1) * 0.12);
+    beacon.position.set(pad.x, pad.y + 0.5 + Math.sin(now * 0.004) * 0.06, pad.z);
+    beacon.rotation.y = now * 0.002;
+    cross.classList.add('aim');
+    aimEl.classList.remove('hidden');
+    aimEl.innerHTML = `${icon('target', 17)}<span>조준됨: 패딩 <b>#${pad.code}</b> <small>(클릭 또는 집기)</small></span>`;
+    promptEl.classList.add('hidden');
+    actionBtn.classList.add('hidden');
+  } else {
+    ringMesh.visible = false; ringMesh2.visible = false; beacon.visible = false;
+    cross.classList.remove('aim');
+    aimEl.classList.add('hidden');
+    if (ctx) {
+      promptEl.classList.remove('hidden');
+      const keyTxt = IS_TOUCH ? '' : 'E / 클릭 — ';
+      if (ctx.action === 'stand') {
+        promptEl.innerHTML = `${icon('jump', 16)}<span>${keyTxt}일어나기</span>`;
+      } else {
+        promptEl.innerHTML = `${icon(ctx.icon, 16)}<span>${keyTxt}${ctx.label} (VIP 전용 휴식)</span>`;
+      }
+      actionBtn.classList.remove('hidden');
+      $('btn-action-ico').innerHTML = icon(ctx.icon, 16);
+      $('btn-action-label').textContent = ctx.label;
+    } else {
+      promptEl.classList.add('hidden');
+      actionBtn.classList.add('hidden');
+    }
+  }
+}
+
+// ---------------- 눌림 스케일 (밟히거나 가까이 가면 패딩이 눌림) ----------------
 function updateSquash(dt) {
-  const players = [{ x: S.self.x, z: S.self.z }];
-  for (const rp of S.players.values()) players.push({ x: rp.x, z: rp.z });
-  const R = 0.9;
+  const players = [{ x: S.self.x, y: S.self.y, z: S.self.z, w: 1.0 }];
+  for (const rp of S.players.values()) players.push({ x: rp.x, y: rp.y, z: rp.z, w: 0.9 });
+  const R = 0.95;
   for (const pad of S.pads) {
     if (pad.state !== 'pile' || !pad.mesh) continue;
-    if (pad.y > 1.9 && pad.y < -1) continue;
     let s = 0;
-    if (pad.y < 1.75) {
-      for (const pl of players) {
-        const dx = pad.x - pl.x, dz = pad.z - pl.z;
-        const d2 = dx * dx + dz * dz;
-        if (d2 < R * R) {
-          const v = 1 - Math.sqrt(d2) / R;
-          if (v > s) s = v;
-        }
-      }
+    for (const pl of players) {
+      const dx = pad.x - pl.x, dz = pad.z - pl.z;
+      const d2 = dx * dx + dz * dz;
+      if (d2 > R * R) continue;
+      const dy = pad.y - pl.y;
+      if (dy > 1.6 || dy < -0.45) continue;
+      let v = 1 - Math.sqrt(d2) / R;
+      // 밟고 있으면(발이 패딩 윗면 근처) 더 눌림
+      if (Math.abs(dy) < 0.25) v = Math.max(v, 0.85);
+      if (v > s) s = v;
     }
-    pad.targetSquash = s;
-    const cur = pad.squash;
-    if (Math.abs(cur - s) > 0.004 || s === 0 && cur > 0) {
-      pad.squash = cur + (s - cur) * Math.min(1, dt * 10);
-      if (pad.squash < 0.004) pad.squash = 0;
-      const q = pad.squash;
-      pad.mesh.scale.set(1 + 0.1 * q, 1 + 0.05 * q, 1 - 0.32 * q);
-    }
+    pad.squash += (s - pad.squash) * Math.min(1, dt * 10);
+    if (pad.squash < 0.004) pad.squash = 0;
+    const q = pad.squash;
+    pad.mesh.scale.set(1 + 0.08 * q, 1 + 0.05 * q, 1 - 0.26 * q);
   }
 }
 
@@ -947,58 +1291,86 @@ window.addEventListener('resize', onResize);
 
 // ---------------- 초기 배경(입장 화면 뒤 3D 강당 + 데모 산더미) ----------------
 (async function boot() {
-  // 테스트/자동입장: ?name=...&autostart=1 이면 데모 산더미를 건너뛰고 바로 입장
   if (urlParams.get('autostart') === '1' && urlParams.get('name')) {
     $('loading').classList.add('hidden');
     $('screen-join').classList.remove('hidden');
     $('join-form').dispatchEvent(new Event('submit', { cancelable: true }));
     return;
   }
+  // 입장 화면 뒤 배경: 기본 시드 산더미를 미리 보여줌 (서버 없이도)
   const demoSeed = 20260116;
-  const demoRound = { no: 0, seed: demoSeed, targetTraits: generateRound(demoSeed).target, phase: 'playing' };
-  S.round = null;
-  await buildRoundWorld({ ...demoRound, seed: demoSeed }, null, true);
-  // 데모 중에는 참고 사진 불필요
-  S.refUrl = null; S.refSeed = null;
+  try {
+    const demoR = generateRound(demoSeed);
+    const r = generateRound(demoSeed);
+    const realIdx = r.paddings.findIndex((p) => p.real);
+    const layoutPads = r.paddings;
+    // 데모는 클라이언트에서 직접 물리를 돌려 미리 쌓음
+    const { buildPile, packPositions } = await import('./gameShared.js');
+    const pos = buildPile(demoSeed);
+    S.round = null;
+    await buildRoundWorld({ seed: demoSeed, swapId: -1, positions: packPositions(pos), targetTraits: r.target }, null, true);
+    S.refUrl = null; S.refSeed = null;
+  } catch (e) { console.warn('demo world failed', e); }
   $('loading').classList.add('hidden');
   $('screen-join').classList.remove('hidden');
+  refreshVipVisuals();
 })();
 
 // ---------------- 테스트/디버그 API ----------------
 window.__PADGAME__ = {
   S,
   send,
+  puff,
+  THREE,
+  get inspectMesh() { return inspectMesh; },
+  get inspectScene() { return inspectScene; },
+  get camera() { return camera; },
+  get renderer() { return renderer; },
   api: {
     pick: (id) => send({ t: 'pick', id }),
     choose: (id) => send({ t: 'choose', id }),
     discard: (id) => send({ t: 'discard', id }),
     chat: (text) => { send({ t: 'chat', text }); },
-    setLook: (yaw, pitch) => { S.self.yaw = yaw; if (pitch != null) S.self.pitch = pitch; },
+    jump: () => requestJump(),
+    pose: (p) => doPose(p),
+    grab: () => tryGrab(),
+    setLook: (yaw, pitch) => { if (S.self.pose) { S.look.yaw = yaw; if (pitch != null) S.look.pitch = pitch; } else { S.self.yaw = yaw; if (pitch != null) S.self.pitch = pitch; } },
     walkTo: (x, z, timeoutMs = 12000) => new Promise((resolve) => {
       const t0 = performance.now();
       const timer = setInterval(() => {
+        if (S.self.pose) { clearInterval(timer); resolve(false); return; }
         const dx = x - S.self.x, dz = z - S.self.z;
         const d = Math.hypot(dx, dz);
-        if (d < 0.08) { clearInterval(timer); S.self.moving = false; resolve(true); return; }
+        if (d < 0.09) { clearInterval(timer); S.self.moving = false; resolve(true); return; }
         if (performance.now() - t0 > timeoutMs) { clearInterval(timer); resolve(false); return; }
-        const step = Math.min(0.3, d);
-        let nx = S.self.x + (dx / d) * step, nz = S.self.z + (dz / d) * step;
-        // 산더미 원 안으로 들어가야 하면 원 둘레를 따라 목표 각도 쪽으로 우회
-        if (Math.hypot(nx - PILE.x, nz - PILE.z) < PILE.blockRadius + 0.03) {
-          const ca = Math.atan2(S.self.z - PILE.z, S.self.x - PILE.x);
-          const ta = Math.atan2(z - PILE.z, x - PILE.x);
-          let da = ta - ca;
-          while (da > Math.PI) da -= Math.PI * 2;
-          while (da < -Math.PI) da += Math.PI * 2;
-          const rr = PILE.blockRadius + 0.06;
-          const dAng = Math.sign(da || 1) * Math.min(0.045, Math.abs(da));
-          nx = PILE.x + Math.cos(ca + dAng) * rr;
-          nz = PILE.z + Math.sin(ca + dAng) * rr;
+        const step = Math.min(0.22, d);
+        const nx = S.self.x + (dx / d) * step, nz = S.self.z + (dz / d) * step;
+        stepSelfHorizontal(nx, nz);
+        S.self.moving = true;
+        send({ t: 'move', x: r3(S.self.x), z: r3(S.self.z), yaw: r3(S.self.yaw), moving: true });
+      }, 33);
+    }),
+    // 산더미 위를 점프하며 목표 지점까지 올라가는 테스트용 자동 도약
+    climbTo: (x, z, timeoutMs = 15000) => new Promise((resolve) => {
+      const t0 = performance.now();
+      let lastJump = 0;
+      const timer = setInterval(() => {
+        if (S.self.pose) { clearInterval(timer); resolve(false); return; }
+        const dx = x - S.self.x, dz = z - S.self.z;
+        const d = Math.hypot(dx, dz);
+        if (d < 0.25) { clearInterval(timer); S.self.moving = false; resolve(true); return; }
+        if (performance.now() - t0 > timeoutMs) { clearInterval(timer); resolve(false); return; }
+        const step = Math.min(0.17, d);
+        const ox = S.self.x, oz = S.self.z;
+        stepSelfHorizontal(S.self.x + (dx / d) * step, S.self.z + (dz / d) * step);
+        const blocked = Math.abs(S.self.x - ox) < 1e-4 && Math.abs(S.self.z - oz) < 1e-4;
+        S.self.moving = true;
+        send({ t: 'move', x: r3(S.self.x), z: r3(S.self.z), yaw: r3(S.self.yaw), moving: true });
+        if ((blocked || S.self.y < surfaceBelow(S.pads, S.self.x, S.self.z, S.self.y + 0.9) - 0.05) && S.self.grounded && performance.now() - lastJump > 450) {
+          lastJump = performance.now();
+          requestJump();
         }
-        const c = constrainSelf(nx, nz);
-        S.self.x = c.x; S.self.z = c.z; S.self.moving = true;
-        send({ t: 'move', x: S.self.x, z: S.self.z, yaw: S.self.yaw, moving: true });
-      }, 34);
+      }, 33);
     }),
     lookAtPad: (padId) => {
       const pad = S.padById.get(padId);
@@ -1006,16 +1378,32 @@ window.__PADGAME__ = {
       const dx = pad.x - S.self.x, dz = pad.z - S.self.z;
       S.self.yaw = Math.atan2(-dx, -dz);
       const horiz = Math.hypot(dx, dz);
-      S.self.pitch = Math.atan2(pad.y - PLAYER.eye, horiz);
+      S.self.pitch = Math.atan2(pad.y - (S.self.y + PLAYER.eye), horiz);
+      return true;
+    },
+    aimAtPad: (padId) => {
+      // 화면 좌표 투영으로 마우스 NDC 조준 (테스트용)
+      const pad = S.padById.get(padId);
+      if (!pad) return false;
+      if (S.self.pose) return false;
+      const dx = pad.x - S.self.x, dz = pad.z - S.self.z;
+      S.self.yaw = Math.atan2(-dx, -dz);
+      const horiz = Math.hypot(dx, dz);
+      S.self.pitch = Math.atan2(pad.y - (S.self.y + PLAYER.eye), horiz);
       return true;
     },
     state: () => ({
       selfId: S.selfId, name: S.name, roundNo: S.round?.no, seed: S.round?.seed, phase: S.round?.phase,
-      self: { x: S.self.x, z: S.self.z, yaw: S.self.yaw, jailed: S.self.jailed, heldId: S.self.heldId },
+      self: { x: S.self.x, y: S.self.y, z: S.self.z, vy: S.self.vy, yaw: S.self.yaw, pitch: S.self.pitch, jailed: S.self.jailed, heldId: S.self.heldId, pose: S.self.pose, grounded: S.self.grounded },
       online: S.players.size + (S.joined ? 1 : 0), left: countLeft(),
       inspectOpen: S.inspect.open, inspectPadId: S.inspect.padId, hoverId: S.hoverId,
+      aimLabel: document.getElementById('aim-label').classList.contains('hidden') ? null : document.getElementById('aim-label').textContent,
+      crosshairAim: document.getElementById('crosshair').classList.contains('aim'),
       refLoaded: !!S.refUrl, pads: S.pads.length, meshes: S.meshList.length,
-      players: [...S.players.values()].map((p) => ({ id: p.id, name: p.name, x: p.x, z: p.z, jailed: p.jailed, held: p.held })),
+      vip: { leaders: S.vip.leaders.slice(), maxWins: S.vip.maxWins, amIin: isVipMe() },
+      fxActive: S.fxActive, puffSpawns: puff.spawnCount,
+      ctx: S.ctx ? { action: S.ctx.action, pose: S.ctx.pose } : null,
+      players: [...S.players.values()].map((p) => ({ id: p.id, name: p.name, x: p.x, y: p.y, z: p.z, jailed: p.jailed, held: p.held, pose: p.pose, flags: p.flags })),
     }),
   },
 };
