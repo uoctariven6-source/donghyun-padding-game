@@ -1,5 +1,5 @@
-// 《동현의 패딩 찾기》 v2.0.0 — Express + ws 실시간 멀티플레이 서버
-// 권위형 게임 상태 + 실제 3D 패딩 물리(쌓기·밀림·미끄러짐·무너짐) + VIP 룸 권한 + 점프/포즈 동기화
+// 《동현의 패딩 찾기》 v2.1.0 — Express + ws 실시간 멀티플레이 서버
+// 권위형 게임 상태 + 실제 3D 패딩 물리(쌓기·무너짐 — 플레이어 접촉으로는 절대 밀리지 않는 정지 산더미) + VIP 룸 권한 + 점프/등반/포즈 동기화
 import express from 'express';
 import http from 'node:http';
 import path from 'node:path';
@@ -8,8 +8,8 @@ import { WebSocketServer } from 'ws';
 import {
   VERSION, HALL, JAIL, VIP, VIP_DOOR_OUT, VIP_STAND, PILE, PAD, PLAYER, PLAYER_COLORS,
   generateLayout, packPositions, spawnPoints, jailSpot, insideJail, insideVip, clamp,
-  computeVipLeaders, resolveMove, moveBlockedAt, surfaceBelow, highestTopAt, groundBaseAt,
-  canReachPad, isPadCovered, PileSim,
+  computeVipLeaders, resolveMove, surfaceBelow, groundBaseAt,
+  canReachPad, canPickPad, isPadCovered, PileSim,
 } from './public/js/gameShared.js';
 import { createStore } from './lib/db.js';
 
@@ -215,76 +215,31 @@ function newRound(seed = null) {
   console.log(`[round] #${G.roundNo} seed=${G.seed} built=${Date.now() - t0}ms real=${layout.realIdx} swap=${layout.swapId} target=${JSON.stringify(G.target)}`);
 }
 
-// ---------------- 패딩 물리(서버 권위) ----------------
+// ---------------- 패딩 물리 (제거 시 붕괴만 — 플레이어 접촉으로는 정지: 밀침/충격 없음) ----------------
 function wakeAbovePad(pad, radius = 1.35, height = 3.4) {
   G.sim.rebuildGrid();
   return G.sim.wakeNear(pad.x, pad.y, pad.z, radius, pad.y - 0.15, height);
 }
 
-function hardLandPush(pl) {
-  const nb = G.sim.neighbors(pl.x, pl.z, 1.15, []);
-  for (const q of nb) {
-    if (q.state !== 'pile') continue;
-    const dx = q.x - pl.x, dz = q.z - pl.z;
-    const d = Math.hypot(dx, dz);
-    if (d > 1.05) continue;
-    if (Math.abs(q.y - pl.y) > 1.0) continue;
-    const k = (1.05 - d) * 1.9;
-    if (d > 1e-3) { q.vx += (dx / d) * k; q.vz += (dz / d) * k; }
-    G.sim.wake(q);
-  }
-}
-
-// 플레이어가 지나가며 패딩을 툭 치면 밀려나고, 뛰어내리면 주변 패딩이 흩어짐
-function pushPadsByPlayers() {
-  if (!G.sim) return;
-  for (const pl of G.players.values()) {
-    if (pl.jailed || pl.pose) continue;
-    if (!pl.moving && pl.grounded) continue; // 가만히 서 있으면 밀지 않음
-    G.sim.rebuildGrid();
-    const nb = G.sim.neighbors(pl.x, pl.z, PAD.r + 0.5, []);
-    const minD = PAD.r + 0.20;
-    for (const q of nb) {
-      if (q.state !== 'pile') continue;
-      const qTop = q.y + PAD.th, qBot = q.y - PAD.th;
-      if (qTop <= pl.y + 0.06 || qBot >= pl.y + 1.5) continue;
-      let dx = q.x - pl.x, dz = q.z - pl.z;
-      let d = Math.hypot(dx, dz);
-      if (d >= minD) continue;
-      let ux, uz;
-      if (d > 1e-3) { ux = dx / d; uz = dz / d; }
-      else { const a = Math.random() * Math.PI * 2; ux = Math.cos(a); uz = Math.sin(a); }
-      const overlap = minD - d;
-      q.x += ux * overlap * 0.55; q.z += uz * overlap * 0.55;
-      const impulse = pl.moving ? 1.55 : 0.9;
-      q.vx += ux * impulse; q.vz += uz * impulse;
-      G.sim.wake(q);
-      G.sim.changed.add(q.id);
-    }
-  }
-}
-
-// ---------------- 플레이어 물리(점프·지면·감옥/데크) ----------------
+// ---------------- 플레이어 물리(점프·지면·감옥/데크·포즈) ----------------
+// x,z·발높이(y)·공중상태(grounded/vy)는 클라이언트 예측을 받아 상한만 검증해 반영하고(move 메시지),
+// 여기서는 공중 포물선(점프)을 서버가 직접 적분한다.
 function tickPlayers(dt) {
   const pads = G.paddings;
   for (const pl of G.players.values()) {
     if (pl.pose) { pl.y = VIP.floorY; pl.vy = 0; pl.grounded = true; pl.moving = false; continue; }
-    const base = groundBaseAt(pl.x, pl.z);
-    if (pl.grounded) {
-      const gh = Math.max(base, surfaceBelow(pads, pl.x, pl.z, pl.y + PLAYER.stepUp));
-      if (gh > pl.y + 0.001) pl.y = gh;
-      else if (pl.y - gh > 0.38) { pl.grounded = false; pl.vy = 0; }
-      else pl.y = gh;
-    }
     if (!pl.grounded) {
       pl.vy -= PLAYER.gravity * dt;
       pl.y += pl.vy * dt;
-      const land = Math.max(base, surfaceBelow(pads, pl.x, pl.z, pl.y + 0.34));
-      if (pl.vy <= 0 && pl.y <= land) {
-        if (pl.vy < -3.4) hardLandPush(pl);
-        pl.y = land; pl.vy = 0; pl.grounded = true;
-      }
+      const land = Math.max(groundBaseAt(pl.x, pl.z), surfaceBelow(pads, pl.x, pl.z, pl.y + 0.34));
+      if (pl.vy <= 0 && pl.y <= land) { pl.y = land; pl.vy = 0; pl.grounded = true; }
       if (pl.y > 7.0) { pl.y = 7.0; if (pl.vy > 0) pl.vy = 0; }
+    } else if (!pl.hasY) {
+      // 발높이를 보고하지 않는 클라이언트(통합테스트 등): 서버가 패딩 표면 높이를 따라간다
+      const gh = Math.max(groundBaseAt(pl.x, pl.z), surfaceBelow(pads, pl.x, pl.z, pl.y + PLAYER.stepUp));
+      if (gh > pl.y + 0.001) pl.y = gh;
+      else if (pl.y - gh > 0.38) { pl.grounded = false; pl.vy = 0; }
+      else pl.y = gh;
     }
   }
 }
@@ -299,6 +254,14 @@ function applyMove(pl, msg) {
   let x = Number(msg.x), z = Number(msg.z), yaw = Number(msg.yaw);
   if (!Number.isFinite(x) || !Number.isFinite(z)) return;
   if (!Number.isFinite(yaw)) yaw = pl.yaw;
+
+  // 감옥에 갇힌 뒤 늦게 도착한 '감옥 밖 좌표' move(텔레포트 직전에 보낸 것)는 버린다
+  // → 감옥 위치·시점이 밖으로 끌려나가거나 구석으로 밀리지 않게
+  if (pl.jailed) {
+    const m = 0.8;
+    if (x < JAIL.minX - m || x > JAIL.maxX + m || z < JAIL.minZ - m || z > JAIL.maxZ + m) return;
+  }
+
   const maxStep = PLAYER.speed * dt * 1.65 + 0.32;
   const dx = x - pl.x, dz = z - pl.z;
   const step = Math.hypot(dx, dz);
@@ -320,18 +283,25 @@ function applyMove(pl, msg) {
     }
   }
 
-  // 패딩 산더미 위 이동: 걸어서 오를 수 있는 단차까지만, 공중에서는 점프로 올라탈 수 있음
-  if (!pl.jailed) {
-    const can = (tx, tz) => !moveBlockedAt(G.paddings, tx, tz, pl.y, pl.grounded);
-    if (!can(x, z)) {
-      if (can(x, pl.z)) z = pl.z;
-      else if (can(pl.x, z)) x = pl.x;
-      else { x = pl.x; z = pl.z; }
-    }
-  }
   pl.x = x; pl.z = z;
   pl.yaw = Math.atan2(Math.sin(yaw), Math.cos(yaw));
   pl.moving = !!msg.moving;
+
+  // 클라이언트가 보고한 발높이·공중 상태 반영 (등반·걷기는 클라이언트 예측, 서버는 이동 한계만 검증)
+  const cy = Number(msg.y);
+  if (Number.isFinite(cy)) {
+    pl.hasY = true;
+    const lim = (PLAYER.speed * 1.7 + PLAYER.climbSpeed) * dt + 0.35;
+    const lo = Math.max(groundBaseAt(x, z), pl.y - lim);
+    pl.y = clamp(cy, lo, Math.min(7.2, pl.y + lim));
+  }
+  if (msg.grounded === false) {
+    pl.grounded = false;
+    const v = Number(msg.vy);
+    if (Number.isFinite(v)) pl.vy = clamp(v, -25, 12);
+  } else if (msg.grounded === true) {
+    pl.grounded = true; pl.vy = 0;
+  }
 }
 
 function actionJump(pl) {
@@ -346,12 +316,6 @@ function actionJump(pl) {
 // ---------------- 게임 액션 ----------------
 function notice(pl, text, kind = 'warn') { wsSend(pl.ws, { t: 'notice', kind, text }); }
 
-function standingOnPad(pl, pad) {
-  // 패딩 위에 올라서 있으면 그 패딩은 집을 수 없음
-  const bh = pad.y + PAD.th;
-  return Math.abs(pl.y - bh) < 0.14 && Math.hypot(pad.x - pl.x, pad.z - pl.z) < PAD.r;
-}
-
 function actionPick(pl, id) {
   if (G.phase !== 'playing') return notice(pl, '라운드가 끝났습니다. 잠시 후 새 라운드가 시작됩니다.');
   if (pl.jailed) return notice(pl, '감옥에 갇혀 있는 동안에는 패딩을 집을 수 없습니다.');
@@ -361,9 +325,9 @@ function actionPick(pl, id) {
   if (!pad) return notice(pl, '없는 패딩입니다.');
   if (pad.state === 'held') return notice(pl, '다른 사람이 이미 들고 있는 패딩입니다.');
   if (pad.state !== 'pile') return notice(pl, '이미 버려진 패딩입니다.');
-  if (!canReachPad(pl.x, pl.y, pl.z, pad)) return notice(pl, '조금 더 가까이 다가가야 닿을 수 있습니다.');
   if (isPadCovered(G.paddings, pad)) return notice(pl, '그 패딩은 다른 패딩 아래에 묻혀 있어 꺼낼 수 없습니다. 위 패딩을 먼저 치워 보세요.');
-  if (standingOnPad(pl, pad)) return notice(pl, '밟고 서 있는 패딩은 집을 수 없습니다.');
+  // 클라 조준과 같은 규칙 + 이동 중 서버-클라 위치 지연을 흡수하는 여유(reachSlack)
+  if (!canPickPad(G.paddings, pl.x, pl.y, pl.z, pad, PLAYER.reach + PLAYER.reachSlack)) return notice(pl, '조금 더 가까이 다가가야 닿을 수 있습니다.');
 
   pad.origin = { x: pad.x, y: pad.y, z: pad.z, yaw: pad.yaw, lie: pad.lie, roll: pad.roll };
   pad.state = 'held';
@@ -550,7 +514,7 @@ wss.on('connection', (ws) => {
       }
       pl = {
         id, name, colorIdx, ws,
-        x: pts[best].x, z: pts[best].z, y: 0, vy: 0, grounded: true, yaw: pts[best].yaw, moving: false,
+        x: pts[best].x, z: pts[best].z, y: 0, vy: 0, grounded: true, hasY: false, yaw: pts[best].yaw, moving: false,
         jailed: false, jailSlot: 0, heldId: null, pose: null,
         joinedAt: Date.now(), lastMoveAt: 0, lastChatAt: 0, lastActionAt: 0, lastJumpAt: 0, lastVipNotice: 0,
       };
@@ -591,7 +555,7 @@ wss.on('connection', (ws) => {
     }
     if (msg.t === 'pick' || msg.t === 'choose' || msg.t === 'discard') {
       const now = Date.now();
-      if (now - pl.lastActionAt < 130) { notice(pl, '너무 빠른 입력입니다. 잠시 후 다시 시도해 주세요.'); return; }
+      if (now - pl.lastActionAt < 90) { notice(pl, '너무 빠른 입력입니다. 잠시 후 다시 시도해 주세요.'); return; }
       pl.lastActionAt = now;
       if (msg.t === 'pick') actionPick(pl, msg.id);
       else if (msg.t === 'choose') actionChoose(pl, msg.id);
@@ -641,9 +605,7 @@ setInterval(() => {
 
     // 플레이어 물리(점프·지면)
     tickPlayers(dt);
-    // 플레이어 → 패딩 밀침
-    pushPadsByPlayers();
-    // 패딩 물리 (2 서브스텝)
+    // 패딩 물리 (제거로 인한 붕괴만 2 서브스텝 — 플레이어 접촉으로는 정지: 밀침 없음)
     if (G.sim && G.sim.awake.size > 0) {
       G.sim.step(dt / 2);
       G.sim.step(dt / 2);

@@ -1,10 +1,10 @@
-// main.js v2.0.0 — 《동현의 패딩 찾기》 클라이언트
-// Three.js 1인칭 렌더러 + 실제 물리 패딩 산더미 + 점프/등반 + 조준 하이라이트 + "펑" 이펙트 + VIP 라운지(침대/소파) + WebSocket 동기화
+// main.js v2.1.0 — 《동현의 패딩 찾기》 클라이언트
+// Three.js 1인칭 렌더러 + 실제 물리 패딩 산더미 + 기어오르기 등반 + 점프 + 조준 하이라이트 + "펑" 이펙트 + VIP 라운지(침대/소파) + WebSocket 동기화
 import * as THREE from '../vendor/three.module.min.js';
 import {
   VERSION, HALL, JAIL, VIP, VIP_STAND, PILE, PAD, PLAYER, PLAYER_COLORS,
   generateRound, LENGTHS, clamp, insideJail, insideVip, resolveMove, moveBlockedAt,
-  surfaceBelow, highestTopAt, groundBaseAt, canReachPad, isPadCovered, applySwap, PileSim,
+  surfaceBelow, highestTopAt, groundBaseAt, canReachPad, canPickPad, isPadCovered, applySwap, PileSim, stepPlayer,
 } from './gameShared.js';
 import { buildPaddingMesh, createPaddingMaterial, createFabricMaterial, createHighlightMaterial, renderReferencePhoto } from './paddingModel.js';
 import { buildArena, buildEnvironment } from './arena.js';
@@ -29,7 +29,7 @@ const S = {
   round: null,
   pads: [], padById: new Map(), meshList: [],
   players: new Map(),
-  self: { x: 0, y: 0, z: 8, vy: 0, yaw: 0, pitch: 0, grounded: true, jailed: false, heldId: null, pose: null, moving: false },
+  self: { x: 0, y: 0, z: 8, vy: 0, yaw: 0, pitch: 0, grounded: true, climbing: false, jailed: false, heldId: null, pose: null, moving: false },
   look: { yaw: 0, pitch: 0 },   // 침대/소파에 누워있을 때 시선
   vip: { leaders: [], maxWins: 0, counts: {} },
   hoverId: null,
@@ -404,17 +404,21 @@ async function handleMessage(msg) {
           S.self.jailed = !!(flags & 2);
           const posed = S.self.pose != null;
           if (S.self.jailed) {
-            // 감옥에 갇히면 서버 좌표(감옥 안)로 스냅 (텔레포트 직후 1회는 반드시 스냅)
-            if (S.jailTeleport || Math.hypot(x - S.self.x, z - S.self.z) > 0.8 || Math.abs(y - S.self.y) > 0.5) {
-              S.self.x = x; S.self.y = y; S.self.z = z; S.self.yaw = yaw; S.self.vy = 0; S.self.grounded = true;
+            const d = Math.hypot(x - S.self.x, z - S.self.z);
+            if (S.jailTeleport) {
+              // 감옥 텀레포트 직후 1회: 서버가 알려준 감옥 대기 좌표·시점으로 정확히 안착
+              S.self.x = x; S.self.y = y; S.self.z = z; S.self.yaw = yaw; S.self.vy = 0; S.self.grounded = true; S.self.climbing = false;
               S.jailTeleport = false;
               S.self.pitch = 0;
+            } else if (d > 0.8) {
+              // 위치가 크게 어긋난 경우만 수평 보정 — 감옥 안 점프 중에는 y·vy·grounded 를 건드리지 않는다(점프 취소·튕기 방지)
+              S.self.x = x; S.self.z = z; S.self.yaw = yaw;
             }
           } else if (!posed) {
-            // 서버와 큰 차이가 나면 보정 (일상 이동은 클라이언트 예측 우선)
+            // 서버와 큰 차이가 나면 보정 (일상 이동은 클라이언트 예측 우선) — 공중(점프) 중 y 보정은 건너뛴다
             const d = Math.hypot(x - S.self.x, z - S.self.z);
             if (d > 1.6) { S.self.x = x; S.self.z = z; }
-            if (Math.abs(y - S.self.y) > 0.9) { S.self.y = y; S.self.vy = 0; S.self.grounded = !!(flags & 16); }
+            if (S.self.grounded && Math.abs(y - S.self.y) > 0.9) { S.self.y = y; S.self.vy = 0; S.self.grounded = !!(flags & 16); }
           }
           continue;
         }
@@ -498,9 +502,11 @@ async function handleMessage(msg) {
     }
     case 'youJailed': {
       S.self.jailed = true;
-      S.jailTeleport = true; // 서버 좌표(감옥 안)가 도착할 때까지 이동 입력을 잠시 막아 튕김 방지
+      S.jailTeleport = true; // 서버 좌표(감옥 안)가 도착할 때까지 이동 입력·전송을 잠시 멈춤
       S.self.heldId = null;
       S.self.pose = null;
+      S.self.vy = 0; S.self.grounded = true; S.self.climbing = false; S.self.moving = false;
+      S.keys = {}; S.joy.active = false; S.joy.x = 0; S.joy.y = 0;
       $('pose-hint').classList.add('hidden');
       closeInspect(true);
       $('jail-notice').classList.remove('hidden');
@@ -821,17 +827,10 @@ function endDrag(e) {
   if (!isClick) return;
   if (S.self.pose) { doPose(null); return; }
   const ndc = { x: (e.clientX / window.innerWidth) * 2 - 1, y: -(e.clientY / window.innerHeight) * 2 + 1 };
-  const pad = findAimPad(ndc.x, ndc.y);
+  // 클릭/탭한 지점 → 없으면 화면 중앙(조이스틱 이동 중에도 잡힘) — 데스크톱·모바일 공통
+  const pad = findAimPad(ndc.x, ndc.y) || findAimPad(0, 0);
   if (pad) { requestPick(pad.id); return; }
-  if (e.pointerType === 'mouse') {
-    // 마우스 클릭이 패딩이 아니면: 가까운 침대/소파 상호작용
-    if (S.ctx && S.ctx.action !== 'stand') doPose(S.ctx.pose);
-  } else {
-    // 모바일 탭: 중앙 조준(패딩) 또는 상호작용
-    const cp = findAimPad(0, 0);
-    if (cp) requestPick(cp.id);
-    else if (S.ctx && S.ctx.action !== 'stand') doPose(S.ctx.pose);
-  }
+  if (S.ctx && S.ctx.action !== 'stand') doPose(S.ctx.pose);
 }
 canvas.addEventListener('pointerup', endDrag);
 canvas.addEventListener('pointercancel', endDrag);
@@ -887,39 +886,37 @@ function aimNdc() {
 function findAimPad(ndcX, ndcY) {
   const self = S.self;
   if (!S.pads.length) return null;
-  const chestY = self.y + 1.15;
+  const reach = PLAYER.reach;
   const cand = [];
   for (const pad of S.pads) {
     if (pad.state !== 'pile') continue;
-    const dx = pad.x - self.x, dz = pad.z - self.z;
-    const hd = Math.max(0, Math.hypot(dx, dz) - PAD.r * 0.7);
-    const vd = Math.max(0, Math.abs(pad.y - chestY) - 0.45);
-    if (Math.hypot(hd, vd) > PLAYER.reach + 0.4) continue;
+    if (!canReachPad(self.x, self.y, self.z, pad, reach + 0.6)) continue; // 후보(약간 여유 있게 추림)
     cand.push(pad);
   }
   if (!cand.length) return null;
-  // 1) 정확한 레이캐스트 (조준선이 실제로 패딩 메쉬를 맞히면 즉시 선택)
+  // 1) 정확한 레이캐스트 — 조준선이 실제로 맞힌 패딩 중 '집을 수 있는(서버 검증과 같은 규칙)' 것
   raycaster.setFromCamera({ x: ndcX, y: ndcY }, camera);
   const meshes = [];
   for (const p of cand) if (p.mesh && p.mesh.visible) meshes.push(p.mesh);
-  const hits = meshes.length ? raycaster.intersectObjects(meshes, false) : [];
-  for (const h of hits) {
-    const p = S.padById.get(h.object.userData.padId);
-    if (p && p.state === 'pile' && canReachPad(self.x, self.y, self.z, p)) return p;
+  if (meshes.length) {
+    const hits = raycaster.intersectObjects(meshes, false);
+    for (let i = 0; i < hits.length && i < 10; i++) {
+      const p = S.padById.get(hits[i].object.userData.padId);
+      if (p && canPickPad(S.pads, self.x, self.y, self.z, p, reach)) return p;
+    }
   }
-  // 2) 화면상 근접 스냅: 패딩 중심이 조준점 근처에 있으면 보정 선택 (움직이거나 쌓인 패딩도 쉽게 집히게)
-  const maxDist = IS_TOUCH ? 0.14 : 0.11;
+  // 2) 화면 근접 스냅 — 조준점 근처(화면 픽셀 기준, 세로·가로 동일 비율)에 중심이 온 집을 수 있는 패딩
+  const aspect = window.innerWidth / Math.max(1, window.innerHeight);
+  const snapR = IS_TOUCH ? 0.24 : 0.12; // 화면 높이 절반 기준 정규화 거리 (터치가 더 너그럽다)
   let best = null, bestScore = 1e9;
   for (const p of cand) {
-    if (isPadCovered(S.pads, p)) continue;
     _v.set(p.x, p.y, p.z).project(camera);
     if (_v.z < -1 || _v.z > 1) continue;
-    const ddx = _v.x - ndcX, ddy = _v.y - ndcY;
-    const dist = Math.hypot(ddx, ddy);
-    if (dist > maxDist) continue;
-    if (!canReachPad(self.x, self.y, self.z, p)) continue;
-    const world = Math.hypot(p.x - self.x, p.y - chestY, p.z - self.z);
-    const score = dist * 14 + world * 0.22;
+    const dist = Math.hypot((_v.x - ndcX) * aspect, _v.y - ndcY);
+    if (dist > snapR) continue;
+    if (!canPickPad(S.pads, self.x, self.y, self.z, p, reach)) continue;
+    const world = Math.hypot(p.x - self.x, p.y - (self.y + 1.15), p.z - self.z);
+    const score = dist * 10 + world * 0.22;
     if (score < bestScore) { bestScore = score; best = p; }
   }
   return best;
@@ -973,10 +970,11 @@ function requestPick(id) {
   send({ t: 'pick', id });
 }
 function requestJump() {
-  if (!S.joined || S.inspect.open || S.self.pose || S.self.jailed) return;
+  if (!S.joined || S.inspect.open || S.self.pose) return;   // 감옥 안에서도 점프 가능
   if (!S.self.grounded) return;
   S.self.vy = PLAYER.jumpVel;
   S.self.grounded = false;
+  S.self.climbing = false;
   send({ t: 'jump' });
 }
 function doPose(pose) {
@@ -1005,50 +1003,23 @@ $('join-form').addEventListener('submit', (e) => {
 });
 if (urlParams.get('name')) $('nickname').value = urlParams.get('name').slice(0, 12);
 
-// ---------------- 이동/물리 (서버와 동일 규칙) ----------------
+// ---------------- 이동/물리 (공용 stepPlayer — 서버는 x,z·발높이를 권위 검증) ----------------
 let vipBlockToastAt = 0;
-function stepSelfHorizontal(nx, nz) {
+function vipBlockNoticeAt(nx, nz) {
+  // VIP 문 앞 안내(권한 없는 사람이 들어가려 할 때) — 실입력·테스트 이동 공통
   const self = S.self;
-  const vipOk = isVipMe();
-  const res = resolveMove(self.x, self.z, nx, nz, { jailed: self.jailed, vipAllowed: vipOk });
-  // VIP 차단 안내
-  if (!self.jailed && !vipOk && insideVip(nx, nz, 0.4)) {
-    const now = performance.now();
-    if (now - vipBlockToastAt > 1800) {
-      vipBlockToastAt = now;
-      showToast(`최다 패딩 발견자(현재 1등: ${S.vip.leaders.length ? S.vip.leaders.join(', ') : '없음'} · ${S.vip.maxWins}회) 전용 VIP 공간입니다.`);
-    }
-  }
-  let x = res.x, z = res.z;
-  // 패딩 단차/벽 (걸어서는 stepUp 까지, 공중에서는 점프로 올라탈 수 있게)
-  if (!self.jailed) {
-    const can = (tx, tz) => !moveBlockedAt(S.pads, tx, tz, self.y, self.grounded);
-    if (!can(x, z)) {
-      if (can(x, self.z)) z = self.z;
-      else if (can(self.x, z)) x = self.x;
-      else { x = self.x; z = self.z; }
-    }
-  }
-  self.x = x; self.z = z;
+  if (self.jailed || isVipMe() || !insideVip(nx, nz, 0.4)) return;
+  const now = performance.now();
+  if (now - vipBlockToastAt <= 1800) return;
+  vipBlockToastAt = now;
+  showToast(`최다 패딩 발견자(현재 1등: ${S.vip.leaders.length ? S.vip.leaders.join(', ') : '없음'} · ${S.vip.maxWins}회) 전용 VIP 공간입니다.`);
 }
-
-function updateSelfVertical(dt) {
+function sendMove() {
   const self = S.self;
-  const pads = S.pads;
-  const base = groundBaseAt(self.x, self.z);
-  if (self.grounded) {
-    const gh = Math.max(base, surfaceBelow(pads, self.x, self.z, self.y + PLAYER.stepUp));
-    if (gh > self.y + 0.001) self.y = gh;
-    else if (self.y - gh > 0.38) { self.grounded = false; self.vy = 0; }
-    else self.y = gh;
-  }
-  if (!self.grounded) {
-    self.vy -= PLAYER.gravity * dt;
-    self.y += self.vy * dt;
-    const land = Math.max(base, surfaceBelow(pads, self.x, self.z, self.y + 0.34));
-    if (self.vy <= 0 && self.y <= land) { self.y = land; self.vy = 0; self.grounded = true; }
-    if (self.y > 7.0) { self.y = 7.0; if (self.vy > 0) self.vy = 0; }
-  }
+  send({
+    t: 'move', x: r3(self.x), z: r3(self.z), y: r3(self.y), vy: r3(self.vy), yaw: r3(self.yaw),
+    moving: !!self.moving && !self.pose, grounded: !!self.grounded,
+  });
 }
 
 let moveAccum = 0;
@@ -1065,26 +1036,29 @@ function updateSelfMovement(dt) {
   }
   f = clamp(f, -1, 1); r = clamp(r, -1, 1);
   const mag = Math.hypot(f, r);
-  let moving = false;
-  if (mag > 0.08) {
-    const nf = f / Math.max(1, mag), nr = r / Math.max(1, mag);
+  let spd = 0;
+  if (self.pose || S.jailTeleport) {
+    self.climbing = false; self.moving = false;
+  } else {
     const sy = Math.sin(self.yaw), cy = Math.cos(self.yaw);
-    const fx = -sy, fz = -cy, rx = cy, rz = -sy;
-    const vx = fx * nf + rx * nr, vz = fz * nf + rz * nr;
-    const step = PLAYER.speed * dt * Math.min(1, mag);
-    const ox = self.x, oz = self.z;
-    stepSelfHorizontal(self.x + vx * step, self.z + vz * step);
-    if (Math.abs(self.x - ox) > 1e-5 || Math.abs(self.z - oz) > 1e-5) moving = true;
+    let vx = 0, vz = 0;
+    if (mag > 0.08) {
+      const nf = f / Math.max(1, mag), nr = r / Math.max(1, mag);
+      vx = -sy * nf + cy * nr;
+      vz = -cy * nf - sy * nr;
+      // VIP 문 앞 안내(권한 없는 사람이 들어가려 할 때)
+      const wantX = self.x + vx * PLAYER.speed * dt, wantZ = self.z + vz * PLAYER.speed * dt;
+      vipBlockNoticeAt(wantX, wantZ);
+    }
+    const res = stepPlayer(S.pads, self, vx, vz, dt, { move: { jailed: self.jailed, vipAllowed: isVipMe() }, noPads: self.jailed });
+    self.moving = !!(res.moved || res.climbed);
+    if (self.moving) spd = Math.min(1, mag);
   }
-  self.moving = moving && !self.pose;
-  if (!self.pose) updateSelfVertical(dt);
   moveAccum += dt;
-  if (moveAccum >= 0.05 && S.joined) {
+  if (moveAccum >= 0.05 && S.joined && !S.jailTeleport) {
     moveAccum = 0;
-    if (self.pose) send({ t: 'move', x: r2(self.x), z: r2(self.z), yaw: r3(self.yaw), moving: false });
-    else send({ t: 'move', x: r3(self.x), z: r3(self.z), yaw: r3(self.yaw), moving: self.moving });
+    sendMove();
   }
-  const spd = moving ? Math.min(1, mag) : 0;
   S.bobPhase += dt * (7.5 + spd * 2.5) * (spd > 0 ? 1 : 0);
   return spd;
 }
@@ -1344,13 +1318,14 @@ window.__PADGAME__ = {
         if (d < 0.09) { clearInterval(timer); S.self.moving = false; resolve(true); return; }
         if (performance.now() - t0 > timeoutMs) { clearInterval(timer); resolve(false); return; }
         const step = Math.min(0.22, d);
-        const nx = S.self.x + (dx / d) * step, nz = S.self.z + (dz / d) * step;
-        stepSelfHorizontal(nx, nz);
-        S.self.moving = true;
-        send({ t: 'move', x: r3(S.self.x), z: r3(S.self.z), yaw: r3(S.self.yaw), moving: true });
+        vipBlockNoticeAt(S.self.x + (dx / d) * step, S.self.z + (dz / d) * step);
+        // 실입력과 같은 공용 스텝(등반 포함)을 여러 서브스텝으로 나눠 통합
+        const moved = stepPlayer(S.pads, S.self, dx / d, dz / d, step / PLAYER.speed, { move: { jailed: S.self.jailed, vipAllowed: isVipMe() }, noPads: S.self.jailed });
+        S.self.moving = !!(moved.moved || moved.climbed);
+        sendMove();
       }, 33);
     }),
-    // 산더미 위를 점프하며 목표 지점까지 올라가는 테스트용 자동 도약
+    // 산더미 위를 이동/필요 시 점프하며 목표 지점까지 (걷기 등반으로도 올라감)
     climbTo: (x, z, timeoutMs = 15000) => new Promise((resolve) => {
       const t0 = performance.now();
       let lastJump = 0;
@@ -1358,14 +1333,15 @@ window.__PADGAME__ = {
         if (S.self.pose) { clearInterval(timer); resolve(false); return; }
         const dx = x - S.self.x, dz = z - S.self.z;
         const d = Math.hypot(dx, dz);
-        if (d < 0.25) { clearInterval(timer); S.self.moving = false; resolve(true); return; }
+        if (d < 0.2) { clearInterval(timer); S.self.moving = false; resolve(true); return; }
         if (performance.now() - t0 > timeoutMs) { clearInterval(timer); resolve(false); return; }
         const step = Math.min(0.17, d);
         const ox = S.self.x, oz = S.self.z;
-        stepSelfHorizontal(S.self.x + (dx / d) * step, S.self.z + (dz / d) * step);
-        const blocked = Math.abs(S.self.x - ox) < 1e-4 && Math.abs(S.self.z - oz) < 1e-4;
-        S.self.moving = true;
-        send({ t: 'move', x: r3(S.self.x), z: r3(S.self.z), yaw: r3(S.self.yaw), moving: true });
+        vipBlockNoticeAt(S.self.x + (dx / d) * step, S.self.z + (dz / d) * step);
+        const r = stepPlayer(S.pads, S.self, dx / d, dz / d, step / PLAYER.speed, { move: { jailed: S.self.jailed, vipAllowed: isVipMe() }, noPads: S.self.jailed });
+        const blocked = Math.abs(S.self.x - ox) < 1e-4 && Math.abs(S.self.z - oz) < 1e-4 && !r.climbed;
+        S.self.moving = !!(r.moved || r.climbed);
+        sendMove();
         if ((blocked || S.self.y < surfaceBelow(S.pads, S.self.x, S.self.z, S.self.y + 0.9) - 0.05) && S.self.grounded && performance.now() - lastJump > 450) {
           lastJump = performance.now();
           requestJump();
@@ -1394,7 +1370,7 @@ window.__PADGAME__ = {
     },
     state: () => ({
       selfId: S.selfId, name: S.name, roundNo: S.round?.no, seed: S.round?.seed, phase: S.round?.phase,
-      self: { x: S.self.x, y: S.self.y, z: S.self.z, vy: S.self.vy, yaw: S.self.yaw, pitch: S.self.pitch, jailed: S.self.jailed, heldId: S.self.heldId, pose: S.self.pose, grounded: S.self.grounded },
+      self: { x: S.self.x, y: S.self.y, z: S.self.z, vy: S.self.vy, yaw: S.self.yaw, pitch: S.self.pitch, jailed: S.self.jailed, heldId: S.self.heldId, pose: S.self.pose, grounded: S.self.grounded, climbing: !!S.self.climbing },
       online: S.players.size + (S.joined ? 1 : 0), left: countLeft(),
       inspectOpen: S.inspect.open, inspectPadId: S.inspect.padId, hoverId: S.hoverId,
       aimLabel: document.getElementById('aim-label').classList.contains('hidden') ? null : document.getElementById('aim-label').textContent,

@@ -1,11 +1,11 @@
-// 단위 테스트 v2.0.0: 800개 패딩 생성 규칙 + 실제 물리 산더미(붕 뜸 0) + 표면/이동/감옥/VIP 권한 로직
+// 단위 테스트 v2.1.0: 800개 패딩 생성 규칙 + 실제 물리 산더미(붕 뜸 0) + 표면/등반·이동(갇힘 없음)/감옥/VIP 권한/집기 판정 로직
 import assert from 'node:assert/strict';
 import {
   PILE, PAD, PLAYER, COLORS, TRAIT_KEYS, JAIL, VIP, HALL,
   generateRound, buildPile, generateLayout, traitsKey, traitDiffCount, packPositions, applySwap,
   spawnPoints, jailSpot, insideJail, insideVip, computeVipLeaders, resolveMove,
-  surfaceBelow, highestTopAt, groundBaseAt, getSurfaceHeightAt, canReachPad, isPadCovered,
-  countFloating, padSupportInfo, padTopAt, PileSim, moveBlockedAt, VERSION,
+  surfaceBelow, highestTopAt, groundBaseAt, getSurfaceHeightAt, canReachPad, canPickPad, isPadCovered,
+  countFloating, padSupportInfo, padTopAt, PileSim, moveBlockedAt, stepPlayer, VERSION,
 } from '../public/js/gameShared.js';
 
 let pass = 0, fail = 0;
@@ -21,7 +21,7 @@ async function ta(name, fn) {
 const seeds = [1, 42, 777, 20260116, 0xdeadbeef];
 
 t(`버전 ${VERSION} · 패딩 ${PILE.count}개(700개 이상)`, () => {
-  assert.equal(VERSION, '2.0.0');
+  assert.equal(VERSION, '2.1.0');
   assert.ok(PILE.count >= 750 && PILE.count <= 900, `count=${PILE.count}`);
 });
 
@@ -186,6 +186,99 @@ t('VIP 차단: 비권한자는 절대 못 들어가고(축별 미끄러짐), 권
     x = nr.x; z = nr.z;
     assert.ok(!insideVip(x, z, 0), `leaked ${x},${z}`);
   }
+});
+
+// ---------- v2.1 등반·이동(갇힘 없음) · 패딩 정지 · 집기 판정 ----------
+const DT = 1 / 60;
+function walkPlayer(pads, pl, tx, tz, timeout = 16) {
+  let t = 0, climbedFrames = 0, maxY = pl.y;
+  while (t < timeout) {
+    const dx = tx - pl.x, dz = tz - pl.z, d = Math.hypot(dx, dz);
+    if (d < 0.2) return { ok: true, climbedFrames, maxY };
+    const r = stepPlayer(pads, pl, dx / d, dz / d, DT, { move: { jailed: false, vipAllowed: false } });
+    if (r.climbed) climbedFrames++;
+    if (pl.y > maxY) maxY = pl.y;
+    t += DT;
+  }
+  return { ok: false, climbedFrames, maxY };
+}
+
+t('stepPlayer: 걷기·계단 오르기·점프·하강', () => {
+  const pads = [{ id: 0, state: 'pile', x: 0, y: 0.5, z: 0 }];
+  const pl = { x: 2, z: 0, y: 0, vy: 0, grounded: true, climbing: false };
+  // 평지 걷기
+  stepPlayer(pads, pl, -1, 0, DT, {});
+  assert.ok(Math.abs(pl.x - (2 - PLAYER.speed * DT)) < 1e-9 && pl.y === 0 && pl.grounded);
+  // 점프: 상승 후 원래 지면으로 착지
+  pl.vy = PLAYER.jumpVel; pl.grounded = false; let maxY = 0;
+  for (let i = 0; i < 240; i++) { stepPlayer(pads, pl, -1, 0, DT, {}); maxY = Math.max(maxY, pl.y); if (pl.grounded && i > 5) break; }
+  assert.ok(maxY > 0.9, `jump maxY=${maxY}`);
+  assert.ok(pl.grounded && pl.y >= 0);
+  // 패딩 위로 걸어 올라가기(단차 ≤ stepUp) 및 내려오기
+  const p2 = { x: 0, z: 0.9, y: 0, vy: 0, grounded: true, climbing: false };
+  let maxStepY = 0;
+  for (let i = 0; i < 40; i++) { stepPlayer(pads, p2, 0, -1, DT, {}); maxStepY = Math.max(maxStepY, p2.y); }
+  assert.ok(maxStepY > 0.6, `step up y=${maxStepY}`);
+  for (let i = 0; i < 40; i++) stepPlayer(pads, p2, 0, 1, DT, {});
+  for (let i = 0; i < 40; i++) stepPlayer(pads, p2, 0, 0, DT, {});   // 착지 안정화
+  assert.ok(p2.y === 0 && p2.grounded, `step down y=${p2.y} g=${p2.grounded}`);
+  // 높은 패딩(윗면 1.37m)은 걸어서 바로 못 오르고 막히지만, 계속 밀면 기어올라 넘는다
+  const high = [{ id: 0, state: 'pile', x: 0, y: 1.2, z: 0 }];
+  const before = JSON.stringify(high);
+  const p3 = { x: 1.2, z: 0, y: 0, vy: 0, grounded: true, climbing: false };
+  let climbed = 0, peak = 0;
+  for (let i = 0; i < 80; i++) { const r = stepPlayer(high, p3, -1, 0, DT, {}); if (r.climbed) climbed++; peak = Math.max(peak, p3.y); }
+  assert.ok(climbed > 10, `climbed=${climbed}`);
+  assert.ok(peak > 1.1 && p3.x < 0.4, `peak=${peak} x=${p3.x}`);
+  assert.equal(JSON.stringify(high), before, '패딩 좌표는 그대로');
+});
+
+for (const seed of [777, 42, 20260116]) {
+  t(`seed ${seed}: 산더미 어디서든 갇히지 않는다 — 스폰→꼭대기→바닥 복귀 + 내부 12지점 탈출`, () => {
+    const L = generateLayout(seed);
+    const pads = L.positions.map((p, i) => ({ ...p, id: i, state: 'pile' }));
+    const snap = JSON.stringify(pads.map((p) => [p.x, p.y, p.z]));
+    const sp = spawnPoints(12);
+    for (let k = 0; k < 4; k++) {
+      const pl = { x: sp[k * 3].x, z: sp[k * 3].z, y: 0, vy: 0, grounded: true, climbing: false };
+      const up = walkPlayer(pads, pl, 0, 0, 16);
+      assert.ok(up.ok, `seed ${seed} k=${k} 꼭대기 도착 실패 (${pl.x.toFixed(2)},${pl.y.toFixed(2)},${pl.z.toFixed(2)})`);
+      assert.ok(up.maxY > 1.8, `maxY=${up.maxY}`);
+      const out = walkPlayer(pads, pl, sp[(k * 3 + 6) % 12].x, sp[(k * 3 + 6) % 12].z, 16);
+      assert.ok(out.ok && pl.y < 0.01 && pl.grounded, `seed ${seed} k=${k} 바닥 복귀 실패 (${pl.x.toFixed(2)},${pl.y.toFixed(2)},${pl.z.toFixed(2)})`);
+    }
+    // 산더미 내부(패딩 위/사이)에서 8방향 모두 바닥까지 빠져나옴
+    for (let n = 0; n < 12; n++) {
+      const p = pads[(seed * 131 + n * 7919) % pads.length];
+      if (Math.hypot(p.x, p.z) > 5.6) continue;
+      const pl = { x: p.x, z: p.z, y: p.y + PAD.th, vy: 0, grounded: true, climbing: false };
+      for (let i = 0; i < 20; i++) stepPlayer(pads, pl, 0, 0, DT, {});
+      const ang = (n / 12) * Math.PI * 2;
+      const out = walkPlayer(pads, pl, Math.cos(ang) * 9.5, Math.sin(ang) * 9.5, 18);
+      assert.ok(out.ok && Math.hypot(pl.x, pl.z) > 8.6, `seed ${seed} n=${n} 탈출 실패 (${pl.x.toFixed(2)},${pl.y.toFixed(2)},${pl.z.toFixed(2)})`);
+    }
+    assert.equal(JSON.stringify(pads.map((p) => [p.x, p.y, p.z])), snap, '이동 중 패딩 좌표 불변');
+  });
+}
+
+t('집기 판정: canReachPad(사거리 2.85·위아래 여유) · isPadCovered 완화 · canPickPad 일치', () => {
+  const pad = { id: 0, state: 'pile', x: 0, y: 1.0, z: 0 };
+  // 같은 높이에서 3.2m 앞(가슴 높이 아님) → 여유 반영해 닿음, 4.2m는 초과
+  assert.equal(canReachPad(3.2, 0, 0, pad), true);
+  assert.equal(canReachPad(4.3, 0, 0, pad), false);
+  // 발이 패딩보다 2m 위(산더미 위에서 내려다보는 패딩)도 닿음
+  assert.equal(canReachPad(1.0, 2.0, 0, pad), true);
+  // 바로 위에 덮은 패딩(중심이 0.15 안·0.30 위)만 묻힘, 살짝 비껴(0.25 옆) 얹힌 건 집힘
+  const pads = [pad,
+    { id: 1, state: 'pile', x: 0.1, y: 1.4, z: 0 },   // 덮음
+    { id: 2, state: 'pile', x: 0.3, y: 1.4, z: 0 },   // 비껴
+    { id: 3, state: 'pile', x: 0.1, y: 1.1, z: 0 },   // 같은 높이
+  ];
+  assert.equal(isPadCovered(pads, pad), true);
+  assert.equal(isPadCovered([pad, pads[2], pads[3]], pad), false);
+  assert.equal(canPickPad(pads, 1.0, 0, 0, pad), false);
+  assert.equal(canPickPad([pad, pads[2], pads[3]], 1.0, 0, 0, pad), true);
+  assert.equal(canPickPad([pad], 1.0, 0, 0, { ...pad, state: 'held' }), false);
 });
 
 // ---------- VIP 권한 로직 ----------

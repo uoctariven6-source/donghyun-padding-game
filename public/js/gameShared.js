@@ -1,8 +1,8 @@
-// gameShared.js — 서버(Node)와 클라이언트(브라우저)가 함께 쓰는 순수 ESM 모듈 (v2.0.0)
-// 강당/감옥/VIP/산더미 좌표 상수 + 800개 패딩 결정적 생성기 + 실제 물리 시뮬레이션(쌓기·밀림·미끄러짐)
-// 서버와 클라이언트가 완전히 같은 규칙(물리·이동 클램핑·집기 판정)을 쓰도록 여기서 공유한다.
+// gameShared.js — 서버(Node)와 클라이언트(브라우저)가 함께 쓰는 순수 ESM 모듈 (v2.1.0)
+// 강당/감옥/VIP/산더미 좌표 상수 + 800개 패딩 결정적 생성기 + 실제 물리 시뮬레이션(쌓기·무너짐)
+// 서버와 클라이언트가 완전히 같은 규칙(이동·등반·집기 판정·감옥)을 쓰도록 여기서 공유한다.
 
-export const VERSION = '2.0.0';
+export const VERSION = '2.1.0';
 
 // 강당(체육관) 내부 좌표계: x 좌우(-14..14), z 앞뒤(-22..22), y 위(0..11)
 export const HALL = { minX: -14, maxX: 14, minZ: -22, maxZ: 22, height: 11 };
@@ -43,12 +43,14 @@ export const PLAYER = {
   radius: 0.36,
   eye: 1.62,
   speed: 3.9,
-  reach: 2.55,
+  reach: 2.85,       // 패딩 집기 사거리(가슴 기준)
+  reachSlack: 0.65,  // 서버 집기 검증 여유 — 이동 중 클라 예측 위치와 서버 위치의 50ms 지연 흡수
   maxName: 12,
   halfThick: 0.17,
   jumpVel: 5.5,      // 점프 초기 상승 속도 (약 1.0m 도약)
   gravity: 15,
   stepUp: 0.40,      // 걸어서 바로 올라갈 수 있는 최대 단차
+  climbSpeed: 2.6,   // 막힌 패딩 벽 앞에서 계속 밀면 기어오르는 속도(m/s) — 갇히는 일 없음
   footR: 0.16,
 };
 
@@ -713,8 +715,8 @@ export function countFloating(pads, tol = 0.035) {
 }
 
 // ---------- 직접 묻힘 판정 (집을 수 있는지) ----------
-// 바로 위에 다른 패딩이 얹혀 중심을 덮고 있으면 묻힌 것.
-export function isPadCovered(pads, pad, tolY = 0.24, rad = 0.19) {
+// 바로 위에 다른 패딩이 얹혀 중심을 덮고 있으면 묻힌 것. (v2.1: 살짝 비껴 얹힌 패딩은 집을 수 있게 완화)
+export function isPadCovered(pads, pad, tolY = 0.30, rad = 0.15) {
   const r2 = rad * rad;
   for (let i = 0; i < pads.length; i++) {
     const q = pads[i];
@@ -730,10 +732,17 @@ export function isPadCovered(pads, pad, tolY = 0.24, rad = 0.19) {
 // 플레이어 가슴 높이(발 y + 1.15)에서 패딩 타원체 표면까지의 최단 거리 근사
 export function canReachPad(px, py, pz, pad, reach = PLAYER.reach) {
   const dx = pad.x - px, dz = pad.z - pz;
-  const hd = Math.max(0, Math.hypot(dx, dz) - PAD.r * 0.7);
+  const hd = Math.max(0, Math.hypot(dx, dz) - PAD.r);
   const chestY = py + 1.15;
-  const vd = Math.max(0, Math.abs(pad.y - chestY) - 0.45);
+  const vd = Math.max(0, Math.abs(pad.y - chestY) - 0.85);
   return Math.hypot(hd, vd) <= reach;
+}
+
+// ---------- 집기 가능 판정 (클라 조준 표시·서버 검증 100% 동일 규칙) ----------
+export function canPickPad(pads, px, py, pz, pad, reach = PLAYER.reach) {
+  if (!pad || pad.state !== 'pile') return false;
+  if (isPadCovered(pads, pad)) return false;
+  return canReachPad(px, py, pz, pad, reach);
 }
 
 // ---------- 이동 충돌(클라·서버 100% 동일) ----------
@@ -802,6 +811,62 @@ export function resolveMove(prevX, prevZ, nx, nz, opts = {}) {
     }
   }
   return { x, z };
+}
+
+// ---------- 플레이어 한 스텝 (클라 예측·단위 테스트 공용) ----------
+// st: { x, z, y, vy, grounded, climbing }  (그 밖의 필드는 건드리지 않는다)
+// vx, vz: 이동 입력 벡터(크기 ≤ 1, 카메라 기준). dt: 초.
+// opts.move: resolveMove 옵션 { jailed, vipAllowed }, opts.noPads: 감옥처럼 패딩을 무시할 때 true
+// 규칙:
+//  - 걸어서 stepUp 이하 단차는 바로 오르고, 그보다 높은 패딩 벽은 막히지만 '계속 밀면' climbSpeed 로 기어올라 넘는다 → 어디서도 갇히지 않는다
+//  - 공중(점프)에서는 y+0.32 보다 높은 윗면으로는 수평 이동 불가(벽), 낮은 곳은 넘어간다
+//  - 서 있는 동안에는 아래 표면 높이를 따라가고(≤stepUp 오르기, >0.38 떨어지면 낙하), 공중이면 포물선
+// 반환: { moved, climbed }
+export function stepPlayer(pads, st, vx, vz, dt, opts = {}) {
+  const mag = Math.hypot(vx, vz);
+  let moved = false, climbed = false;
+  st.climbing = false;
+  if (mag > 0.08) {
+    const step = PLAYER.speed * dt * Math.min(1, mag);
+    const wantX = st.x + (vx / mag) * step, wantZ = st.z + (vz / mag) * step;
+    const res = resolveMove(st.x, st.z, wantX, wantZ, opts.move || {});
+    let x = res.x, z = res.z;
+    if (!opts.noPads && moveBlockedAt(pads, x, z, st.y, st.grounded)) {
+      const wallTop = highestTopAt(pads, x, z);
+      // 축별 미끄러짐 시도
+      let sx = x, sz = z;
+      if (!moveBlockedAt(pads, x, st.z, st.y, st.grounded)) sz = st.z;
+      else if (!moveBlockedAt(pads, st.x, z, st.y, st.grounded)) sx = st.x;
+      else { sx = st.x; sz = st.z; }
+      const slideDist = Math.hypot(sx - st.x, sz - st.z);
+      if (st.grounded && Number.isFinite(wallTop) && slideDist < step * 0.35) {
+        // 벽을 정면으로 밀고 있다 → 기어오르기 (벽 꼭대기가 stepUp 안으로 들어오면 다음 스텝에 걸어 올라간다)
+        const ny = Math.min(wallTop - PLAYER.stepUp + 0.02, st.y + PLAYER.climbSpeed * dt);
+        if (ny > st.y + 1e-6) { st.y = ny; climbed = true; st.climbing = true; }
+        x = st.x; z = st.z;
+      } else { x = sx; z = sz; }
+    }
+    moved = Math.abs(x - st.x) > 1e-9 || Math.abs(z - st.z) > 1e-9;
+    st.x = x; st.z = z;
+  }
+  // 수직: 지면(바닥·VIP 데크·패딩 윗면) 추적 / 공중 포물선
+  const base = groundBaseAt(st.x, st.z);
+  if (st.grounded) {
+    if (!st.climbing) {
+      const gh = Math.max(base, surfaceBelow(pads, st.x, st.z, st.y + PLAYER.stepUp));
+      if (gh > st.y + 0.001) st.y = gh;
+      else if (st.y - gh > 0.38) { st.grounded = false; st.vy = 0; }
+      else st.y = gh;
+    }
+  }
+  if (!st.grounded) {
+    st.vy -= PLAYER.gravity * dt;
+    st.y += st.vy * dt;
+    const land = Math.max(base, surfaceBelow(pads, st.x, st.z, st.y + 0.34));
+    if (st.vy <= 0 && st.y <= land) { st.y = land; st.vy = 0; st.grounded = true; }
+    if (st.y > 7.0) { st.y = 7.0; if (st.vy > 0) st.vy = 0; }
+  }
+  return { moved, climbed };
 }
 
 // x,z 가 VIP 내부인가

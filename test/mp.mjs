@@ -1,6 +1,6 @@
-// 멀티플레이 통합 테스트 v2.0.0: 실제 서버(Express+ws) + WebSocket 3클라이언트
-// 입장 → 800개 물리 산더미 → 집기 잠금 → 버리기("펑" 이벤트·물리 붕괴) → 연속 집기(버그 회귀) → 툭 치면 밀림
-// → 점프/Y 동기화 → 감옥(부드러운 경계 클램핑) → 진짜 버리기=전체 실패 → 라운드 리셋 → 진짜 선택=승리
+// 멀티플레이 통합 테스트 v2.1.0: 실제 서버(Express+ws) + WebSocket 3클라이언트
+// 입장 → 800개 물리 산더미 → 집기 잠금 → 버리기("펑" 이벤트·물리 붕괴) → 연속 집기(버그 회귀) → 패딩 정지(접촉해도 안 밀림) → 이동 중 집기 여유
+// → 점프/Y 동기화 → 산더미 위 자유 이동·이탈 → 감옥(텔레포트 정확·늦은 move 무시·점프/이동) → 진짜 버리기=전체 실패 → 라운드 리셋 → 진짜 선택=승리
 // → VIP 권한(1등·공동 1등·새 1등 교체·퇴장·비권한 차단) → 침대 눕기/소파 앉기 동기화 → 연결 끊김 복구
 import { spawn } from 'node:child_process';
 import assert from 'node:assert/strict';
@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
 import {
   generateLayout, PILE, JAIL, VIP, VIP_DOOR_OUT, PLAYER, PAD, insideJail, insideVip, generateRound, applySwap,
-  canReachPad, isPadCovered, groundBaseAt, surfaceBelow,
+  canReachPad, isPadCovered, groundBaseAt, surfaceBelow, jailSpot,
 } from '../public/js/gameShared.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -270,14 +270,14 @@ const A = new Client('A'), B = new Client('B'), C = new Client('C');
 try {
   // ============ 1) 입장 & 800개 물리 산더미 ============
   const wA = await A.join('승훈');
-  check('welcome: 버전 2.0.0 · 라운드 진행 중 · 800개 좌표(positions) 수신', wA.version === '2.0.0' && wA.round.no >= 1 && wA.round.phase === 'playing' && wA.round.positions.length === 800 && typeof wA.round.swapId === 'number' && wA.round.targetTraits.color === 'black', JSON.stringify({ v: wA.version, n: wA.round.positions.length }));
+  check('welcome: 버전 2.1.0 · 라운드 진행 중 · 800개 좌표(positions) 수신', wA.version === '2.1.0' && wA.round.no >= 1 && wA.round.phase === 'playing' && wA.round.positions.length === 800 && typeof wA.round.swapId === 'number' && wA.round.targetTraits.color === 'black', JSON.stringify({ v: wA.version, n: wA.round.positions.length }));
   check('welcome: VIP 초기 상태 = 0승(아무도 없음)', wA.vip.maxWins === 0 && wA.vip.leaders.length === 0);
   const wB = await B.join('지민');
   const wC = await C.join('친구');
   check('3인 입장 동기화 (pjoin)', (await A.waitFor((m) => m.t === 'pjoin' && m.name === '친구')).id === wC.selfId);
   await sleep(150);
   const health0 = await (await fetch(BASE + '/api/health')).json();
-  check('health: online=3 · paddingsLeft=800 · version 2.0.0', health0.online === 3 && health0.paddingsLeft === 800 && health0.version === '2.0.0', JSON.stringify(health0));
+  check('health: online=3 · paddingsLeft=800 · version 2.1.0', health0.online === 3 && health0.paddingsLeft === 800 && health0.version === '2.1.0', JSON.stringify(health0));
 
   let seed = wA.round.seed;
   let layout = generateLayout(seed);
@@ -331,24 +331,53 @@ try {
     if (pick3) { await sleep(220); A.send({ t: 'discard', id: pick3.idx }); await A.waitFor((m) => m.t === 'released', 3000); }
   }
 
-  // ============ 4) 툭 치면 밀림 + 점프/Y 동기화 ============
-  B.clear();
-  const beforePush = new Map(B.pads);
-  // B를 산더미 바깥쪽 가장자리로 보내 안쪽으로 계속 걸어 밀치게 함
+  // ============ 4) 패딩 정지(플레이어가 건드려도 절대 밀리지 않음) + 점프/Y 동기화 ============
+  // 앞선 버리기로 인한 붕괴가 완전히 멈출 때까지 기다린 뒤 좌표 스냅샷
+  const snapPads = (cl) => JSON.stringify([...cl.pads.entries()].sort((a, b) => a[0] - b[0]).map(([id, q]) => [id, Math.round(q.x * 1000), Math.round(q.y * 1000), Math.round(q.z * 1000)]));
+  async function waitPadsQuiet(cl, ms = 12000) {
+    let prev = null, quiet = 0; const t0 = Date.now();
+    while (Date.now() - t0 < ms) {
+      await sleep(250);
+      const cur = snapPads(cl);
+      if (cur === prev) quiet++; else quiet = 0;
+      prev = cur;
+      if (quiet >= 4) return cur;
+    }
+    return prev;
+  }
+  const quietSnap = await waitPadsQuiet(B);
+  // B를 산더미 가장자리로 보내 안쪽으로 계속 걸어 들어가고·점프·뛰어나오며 한참을 부딪힌다
   const ang = 0.3;
   const edge = { x: Math.cos(ang) * (PILE.radius + 1.6), z: Math.sin(ang) * (PILE.radius + 1.6) };
   await B.walkTo(edge.x, edge.z, 12000);
+  await waitPadsQuiet(B);
   await sleep(150);
   B.clear();
-  for (let i = 0; i < 50; i++) {
+  let bMaxY = 0;
+  for (let i = 0; i < 28; i++) {
     const p = B.pos();
     const dx = Math.cos(ang) * 0.3, dz = Math.sin(ang) * 0.3;
     B.send({ t: 'move', x: p.x - dx, z: p.z - dz, yaw: 0, moving: true });
+    if (i % 9 === 4 && (B.pos().flags & 16)) B.send({ t: 'jump' });
+    await sleep(32);
+    if (B.pos().y > bMaxY) bMaxY = B.pos().y;
+  }
+  // 산더미 밖으로 뛰어나오기
+  for (let i = 0; i < 40; i++) {
+    const p = B.pos();
+    B.send({ t: 'move', x: p.x + Math.cos(ang) * 0.3, z: p.z + Math.sin(ang) * 0.3, yaw: 0, moving: true });
     await sleep(32);
   }
-  await sleep(500);
-  const movedByPush = B.movedPads.size;
-  check('툭 치면 밀림: 플레이어가 걸어 들어가면 패딩들이 실제로 밀려남(pd 델타 다수)', movedByPush >= 4, `moved=${movedByPush}`);
+  await sleep(700);
+  const afterSnap = snapPads(B);
+  let changedPads = 0;
+  {
+    const a = new Map(JSON.parse(quietSnap)); const b = new Map(JSON.parse(afterSnap));
+    for (const [id, v] of a) { const w = b.get(id); if (!w) continue; if (v[1] !== w[1] || v[2] !== w[2] || v[3] !== w[3]) changedPads++; }
+  }
+  check('★ 패딩 정지: 플레이어가 산더미에 걸어 들어가고 점프해도 패딩 좌표가 하나도 변하지 않음 (pd 델타 없음)', changedPads === 0, `changed=${changedPads} pdMsgs=${B.msgs.filter((m) => m.t === 'pd').length}`);
+  const bOut = B.pos();
+  check('플레이어는 막힘 없이 산더미 안으로 들어가(y 상승) 다시 밖으로 빠져나옴(바닥 복귀)', bMaxY > 0.3 && Math.hypot(bOut.x, bOut.z) > PILE.radius + 0.5 && bOut.y < 0.05 && (bOut.flags & 16) !== 0, `maxY=${bMaxY.toFixed(2)} end=(${bOut.x.toFixed(2)},${bOut.y.toFixed(2)},${bOut.z.toFixed(2)})`);
 
   // 점프: B가 점프하면 y가 상승하고 A에게도 y가 동기화됐다가 착지 (어느 지면 위에서든)
   await sleep(500);
@@ -387,33 +416,84 @@ try {
   }
   check('패딩 산더미 위로 걸어오르기/점프해 올라가 지면(y)보다 높이 섬', onPad, `y=${B.pos().y.toFixed(2)} flags=${B.pos().flags}`);
 
+  // ============ 4.5) 이동 중 집기: 서버 위치가 사거리보다 조금 멀어도 여유(reachSlack)로 집힌다 ============
+  {
+    await sleep(250);
+    // C를 산더미 바깥쪽 패딩 앞까지 보내 하나 집었다 버리고, 그 자리에서 검사한다
+    const cPre = await pickAny(C, layout, { real: false, exclude: [fake1idx, pick2?.idx ?? -1, pick3?.idx ?? -1] });
+    check('(준비) C 패딩 앞으로 이동·집기', !!cPre, JSON.stringify(pickAny.lastDebug));
+    if (cPre) { await sleep(250); C.clear(); C.send({ t: 'discard', id: cPre.idx }); await C.waitFor((m) => m.t === 'released', 2500); }
+    await sleep(250);
+    const standC = C.pos();
+    const gone = new Set([fake1idx, pick2?.idx ?? -1, pick3?.idx ?? -1, cPre?.idx ?? -1]);
+    // C가 서 있는 자리에서 사거리 안에 있는(묻히지 않은) 패딩 하나를 고른다
+    const poses = [...C.pads.entries()].filter(([id]) => !gone.has(id)).map(([id, q]) => ({ id, state: 'pile', x: q.x, y: q.y, z: q.z }));
+    let lagTarget = null;
+    for (const p of poses) {
+      if (p.y < 0.15 || p.y > 1.5) continue;
+      const r = Math.hypot(p.x, p.z);
+      if (r < 1.5 || r > PILE.radius * 1.02) continue;
+      if (isPadCovered(poses, p)) continue;
+      if (!canReachPad(standC.x, standC.y, standC.z, p, PLAYER.reach - 0.15)) continue; // 여유 있게 안쪽인 것만
+      lagTarget = p; break;
+    }
+    if (lagTarget) {
+      const dx = standC.x - lagTarget.x, dz = standC.z - lagTarget.z;
+      const d = Math.hypot(dx, dz) || 1;
+      // 서버가 0.45m 뒤처진 시점(=클라가 조준하던 위치에서 0.45m 이동한 뒤)에 pick → 사거리 밖이지만 성공해야 함
+      C.clear();
+      C.send({ t: 'move', x: standC.x + (dx / d) * 0.45, z: standC.z + (dz / d) * 0.45, yaw: 0, moving: true });
+      C.send({ t: 'pick', id: lagTarget.id });
+      const r = await C.waitFor((m) => m.t === 'holding' || m.t === 'notice', 2500);
+      const distOld = Math.hypot(standC.x - lagTarget.x, standC.z - lagTarget.z);
+      check('★ 이동 중 집기: 서버 위치가 사거리보다 0.45m 뒤처져도 여유(reachSlack)로 집힘', r.t === 'holding', JSON.stringify({ distOld, r }));
+      if (r.t === 'holding') { await sleep(200); C.send({ t: 'discard', id: lagTarget.id }); await C.waitFor((m) => m.t === 'released', 2500); }
+    } else {
+      check('★ 이동 중 집기: 테스트용 경계 패딩 후보 찾기', false, 'no lagTarget');
+    }
+  }
+
   // ============ 5) 가짜 선택 → 감옥 + 감옥 이동 클램핑(부드러운 벽) ============
   // A가 검은색 가짜(낚시) 패딩을 집어 선택
   const blackFake = await pickAny(A, layout, { real: false, blackOnly: true, exclude: [fake1idx, pick2?.idx ?? -1, pick3?.idx ?? -1] });
   check('검은색 가짜 패딩 후보 집기 성공', !!blackFake, JSON.stringify(pickAny.lastDebug));
   A.clear(); B.clear();
   await sleep(220);
+  const preJail = A.pos();
   A.send({ t: 'choose', id: blackFake.idx });
+  // 텀레포트 직후에 도착하는 '늦은 move'(감옥 밖 좌표·옛 시점) — 서버가 반드시 버려야 한다
+  A.send({ t: 'move', x: preJail.x, z: preJail.z, yaw: 1.234, moving: true });
   const youJ = await A.waitFor((m) => m.t === 'youJailed', 3000);
   check('가짜 선택 → youJailed(감옥 안내)', /감옥/.test(youJ.message));
   const jailEvt = await B.waitFor((m) => m.t === 'event' && m.event.kind === 'jail', 3000);
   check('전체 공지: 감옥 이벤트', /감옥에 갇혔습니다/.test(jailEvt.event.text));
-  await sleep(150);
+  await sleep(220);
   check('감옥 안으로 이동됨 · jailed 플래그', insideJail(A.pos().x, A.pos().z) && (A.pos().flags & 2) !== 0, JSON.stringify(A.pos()));
+  {
+    const sp0 = jailSpot(0);
+    check('★ 감옥 텔레포트: 대기 좌표(jailSpot)에 정확히 · y=0 · 시점 -π/2(철창 쪽) — 늦은 move에 끌려가지 않음',
+      Math.abs(A.pos().x - sp0.x) < 0.05 && Math.abs(A.pos().z - sp0.z) < 0.05 && Math.abs(A.pos().y) < 0.01 && Math.abs(A.pos().yaw - (-Math.PI / 2)) < 0.02,
+      JSON.stringify({ pos: A.pos(), sp0 }));
+  }
   check('health: jailed=1', (await (await fetch(BASE + '/api/health')).json()).jailed === 1);
 
-  // 감옥 안 이동: 밖으로 나가려 해도 감옥 마진 그대로 유지(서버·클라 공용 규칙)
+  // 감옥 안 이동: 철창(+x) 쪽으로 걸어가면 경계 여유(0.46m)에 정확히 멈춤(서버·클라 공용 resolveMove)
   const jailSamples = [];
-  for (let i = 0; i < 24; i++) { A.send({ t: 'move', x: 6, z: 6, yaw: 0, moving: true }); await sleep(30); jailSamples.push(A.pos()); }
+  for (let i = 0; i < 26; i++) { const cp = A.pos(); A.send({ t: 'move', x: JAIL.maxX, z: cp.z, yaw: -Math.PI / 2, moving: true }); await sleep(30); jailSamples.push(A.pos()); }
   const lastIn = jailSamples[jailSamples.length - 1];
-  check('감옥 이동 제한: 밖으로 못 나감 · 경계 여유(0.45m) 안쪽에 정확히 머묾', insideJail(lastIn.x, lastIn.z) && lastIn.x >= JAIL.minX + 0.44 && lastIn.x <= JAIL.maxX - 0.44 && lastIn.z >= JAIL.minZ + 0.44 && lastIn.z <= JAIL.maxZ - 0.44, JSON.stringify(lastIn));
+  check('감옥 이동 제한: 밖으로 못 나감 · 철창 경계 여유(0.46m) 안쪽에 정확히 머묾', insideJail(lastIn.x, lastIn.z) && Math.abs(lastIn.x - (JAIL.maxX - 0.46)) < 0.02 && lastIn.z >= JAIL.minZ + 0.44 && lastIn.z <= JAIL.maxZ - 0.44, JSON.stringify(lastIn));
   // 벽에 붙은 상태에서 벽을 따라 이동(미끄러짐) — 다른 축은 즉시 움직임
   A.clear();
   const beforeSlide = A.pos();
-  for (let i = 0; i < 8; i++) { const cp = A.pos(); A.send({ t: 'move', x: beforeSlide.x, z: cp.z + 0.22, yaw: 0, moving: true }); await sleep(40); }
+  for (let i = 0; i < 8; i++) { const cp = A.pos(); A.send({ t: 'move', x: beforeSlide.x, z: cp.z + 0.22, yaw: -Math.PI / 2, moving: true }); await sleep(40); }
   await sleep(80);
   const afterSlide = A.pos();
-  check('감옥 벽을 따라 부드럽게 미끄러짐 (다른 축 이동 유지)', Math.abs(afterSlide.z - beforeSlide.z) > 0.25 && afterSlide.x >= JAIL.minX + 0.44, JSON.stringify({ beforeSlide, afterSlide }));
+  check('감옥 벽을 따라 부드럽게 미끄러짐 (다른 축 이동 유지)', Math.abs(afterSlide.z - beforeSlide.z) > 0.25 && Math.abs(afterSlide.x - beforeSlide.x) < 0.02 && afterSlide.x <= JAIL.maxX - 0.44, JSON.stringify({ beforeSlide, afterSlide }));
+  // 감옥 안에서 점프: 0.5m 이상 상승 후 바닥(y=0)으로 착지
+  while (!(A.pos().flags & 16)) await sleep(30);
+  A.send({ t: 'jump' });
+  { let jMax = 0; const tj = Date.now(); while (Date.now() - tj < 1500) { if (A.pos().y > jMax) jMax = A.pos().y; await sleep(28); }
+    check('★ 감옥 안 점프: 0.5m 이상 상승 후 바닥(y=0)으로 착지·감옥 안 유지', jMax > 0.5 && A.pos().y < 0.02 && (A.pos().flags & 16) !== 0 && insideJail(A.pos().x, A.pos().z), `max=${jMax.toFixed(2)} pos=${JSON.stringify(A.pos())}`); }
   // 감옥에서 집기 불가 · 채팅 가능
   A.clear();
   A.send({ t: 'pick', id: 0 });

@@ -1,7 +1,7 @@
 {
   "name": "donghyun-padding-game",
-  "version": "2.0.0",
-  "description": "《동현의 패딩 찾기》 v2.0.0 — 실제 물리로 쌓인 800개 3D 패딩 산더미를 밟고 오르며 진짜 동현의 검은 패딩을 찾는 실시간 멀티플레이 3D 1인칭 게임 (점프·등반, 조준 하이라이트, 펑! 버리기, 감옥 옆 VIP 라운지, Three.js r169 로컬 번들, Express + ws, Neon Postgres, Render Free)",
+  "version": "2.1.0",
+  "description": "《동현의 패딩 찾기》 v2.1.0 — 실제 물리로 쌓인 800개 3D 패딩 산더미(플레이어 접촉에도 밀리지 않는 정지 산더미)를 걸어 오르며(기어오르기 등반·점프) 진짜 동현의 검은 패딩을 찾는 실시간 멀티플레이 3D 1인칭 게임 (감옥 텔레포트/이동 수정, 집기 판정 개선, 조준 하이라이트, 펑! 버리기, VIP 라운지, Three.js r169 로컬 번들, Express + ws, Neon Postgres, Render Free)",
   "type": "module",
   "main": "server.js",
   "scripts": {

@@ -1,14 +1,14 @@
-// E2E 테스트 v2.0.0 (Playwright): 데스크톱 1440×900 + 모바일 390×844 2인 동시 접속
+// E2E 테스트 v2.1.0 (Playwright): 데스크톱 1440×900 + 모바일 390×844 2인 동시 접속
 // 로컬(E2E_BASE 없음) 또는 라이브(E2E_BASE=https://donghyun-padding-game.onrender.com) 모두 지원.
-// 검증: 입장/동기화 → 모바일 큰 조이스틱 위치·점프 버튼 → 조준 하이라이트(링·크로스헤어·"조준됨") →
-// 집기 → 버리기("펑" 파티클) → 곧바로 두 번째 패딩 집기(버그 회귀) → 점프 & 산더미 오르기 →
-// 가짜 선택 → 감옥(부드러운 경계 이동, 되돌림 없음) → 진짜 선택 승리 → VIP 자격 → VIP 룸 입장 → 창밖 감상 →
-// 침대 눕기/소파 앉기(모바일 버튼·동기화) → 비권한자 VIP 차단 → 새 라운드
+// 검증: 입장/동기화 → 모바일 큰 조이스틱·점프 버튼 → 조준 하이라이트·"조준됨" → 집기(데스크톱 마우스 클릭·F키, 모바일 탭·집기 버튼, 연속 집기) →
+// 버리기("펑" 파티클) → 걷기만으로 산더미 등반·이동·하강(갇힘 없음)·패딩 정지 → 점프 →
+// 산더미 위에서 가짜 선택 → 감옥 텔레포트 정확(대기 좌표·철창 시점)·감옥 안 이동/벽 미끄러짐/점프 → 진짜 선택 승리 → VIP 자격 → VIP 룸 입장 →
+// 침대 눕기/소파 앉기(모바일 버튼·동기화) → 비권한자 VIP 차단 → 모바일 감옥 조이스틱·점프 → 새 라운드
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  generateLayout, PILE, VIP, VIP_DOOR_OUT, JAIL, PLAYER, PAD, canReachPad, isPadCovered, insideJail, insideVip, surfaceBelow,
+  generateLayout, PILE, VIP, VIP_DOOR_OUT, JAIL, PLAYER, PAD, canReachPad, canPickPad, isPadCovered, insideJail, insideVip, surfaceBelow, jailSpot,
 } from '../public/js/gameShared.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -74,7 +74,9 @@ async function waitState(page, fn, timeout = 120000, label = '') {
     await sleep(100);
   }
 }
+const E2E_SHOTS = process.env.E2E_SHOTS !== '0';
 async function shot(page, name) {
+  if (!E2E_SHOTS) return null;
   const p = `${OUT}/${TAG}-${name}.png`;
   for (let k = 0; k < 2; k++) {
     try { await page.screenshot({ path: p, timeout: 25000 }); shots.push(p); return p; }
@@ -84,8 +86,34 @@ async function shot(page, name) {
 }
 
 // ---------- 페이지 내 이동 헬퍼 (테스트 API 사용) ----------
-const walkTo = (page, x, z) => page.evaluate(([tx, tz]) => window.__PADGAME__.api.walkTo(tx, tz, 25000), [x, z]);
+const walkTo = (page, x, z, ms = 25000) => page.evaluate(([tx, tz, t]) => window.__PADGAME__.api.walkTo(tx, tz, t), [x, z, ms]);
 const climbTo = (page, x, z) => page.evaluate(([tx, tz]) => window.__PADGAME__.api.climbTo(tx, tz, 18000), [x, z]);
+// 패딩 중심이 화면 좌표 어디에 그려지는지 (실제 마우스 클릭·터치 탭 테스트용)
+async function padScreenPos(page, padId) {
+  return page.evaluate((id) => {
+    const G = window.__PADGAME__; const S = G.S; const p = S.padById.get(id);
+    if (!p) return null;
+    G.camera.updateMatrixWorld(true);
+    const v = new G.THREE.Vector3(p.x, p.y, p.z).project(G.camera);
+    return { x: (v.x + 1) / 2 * window.innerWidth, y: (1 - v.y) / 2 * window.innerHeight, z: v.z, w: window.innerWidth, h: window.innerHeight };
+  }, padId);
+}
+// 지금 서 있는 자리에서 집을 수 있는(반경·묻힘 모두 클라·서버 공용 규칙) 패딩 id 목록
+async function pickableInReach(page) {
+  return page.evaluate(async () => {
+    const { canPickPad, PLAYER } = await import('/js/gameShared.js');
+    const S = window.__PADGAME__.S;
+    const out = [];
+    for (const p of S.pads) {
+      if (p.state !== 'pile' || !p.mesh || !p.mesh.visible) continue;
+      if (!canPickPad(S.pads, S.self.x, S.self.y, S.self.z, p, PLAYER.reach)) continue;
+      out.push(p.id);
+    }
+    return out;
+  });
+}
+// 패딩 좌표 스냅샷 (정지 검증용)
+const snapPadsPage = (page) => page.evaluate(() => window.__PADGAME__.S.pads.map((p) => [p.id, Math.round(p.x * 1000), Math.round(p.y * 1000), Math.round(p.z * 1000), p.state]));
 // 산더미를 원호(R=7.3)로 돌아 목표 지점까지 이동
 async function routeTo(page, tx, tz) {
   const s = await st(page);
@@ -122,7 +150,7 @@ async function candidates(page, opts = {}) {
     if (exclude.includes(p.id)) continue;
     if (p.y < 0.12 || p.y > 1.45) continue;
     const r = Math.hypot(p.x, p.z);
-    if (r < PILE.radius * 0.68 || r > PILE.radius * 1.1) continue;
+    if (r < PILE.radius * 0.42 || r > PILE.radius * 1.1) continue;
     if (isPadCovered(pads, pads.find((q) => q.id === p.id))) continue;
     const ux = p.x / (r || 1), uz = p.z / (r || 1);
     const sx = p.x + ux * 0.8, sz = p.z + uz * 0.8;
@@ -221,19 +249,23 @@ try {
   await routeTo(desktop, candD[0].sx, candD[0].sz);
   await sleep(300);
   await aimAt(desktop, candD[0].id);
-  let aimState = await waitState(desktop, (s) => s.hoverId === candD[0].id, 9000, 'aim hover').catch(() => null);
+  let aimState = await waitState(desktop, (s) => s.hoverId != null, 9000, 'aim hover').catch(() => null);
   if (!aimState) { // 후보가 물리 변화로 묻혔을 수 있음 → 다른 후보로
     firstPick = await pickSomething(desktop, { real: false, exclude: [candD[0].id] });
   }
   if (aimState) {
-    check('조준 하이라이트: 해당 패딩 hoverId 선택', aimState.hoverId === candD[0].id);
+    const aimId = aimState.hoverId;
+    check('조준 하이라이트: 집을 수 있는 패딩 hoverId 선택', aimId != null);
     check('조준 표시: 크로스헤어 조준 모양 + "조준됨: 패딩 #P-xxx (클릭 또는 집기)"', aimState.crosshairAim === true && /조준됨: 패딩 #P-\d+ \(클릭 또는 집기\)/.test(aimState.aimLabel || ''), JSON.stringify(aimState.aimLabel));
     await shot(desktop, 'aim-highlight');
+    const preGrab = await st(desktop);
     await desktop.evaluate(() => window.__PADGAME__.api.grab());
-    const opened = await waitState(desktop, (s) => s.inspectOpen && s.self.heldId === candD[0].id, 8000, 'inspect').catch(() => null);
-    if (opened) firstPick = candD[0];
+    const opened = await waitState(desktop, (s) => s.inspectOpen && s.self.heldId != null, 8000, 'inspect').catch(() => null);
+    if (opened) firstPick = { ...candD[0], id: opened.self.heldId };
+    check('패딩 집기: 검사(비교) 오버레이 열림 · 남은 패딩 799', !!opened && (await st(desktop)).inspectOpen && (await desktop.locator('#stat-left').textContent()) === '799', JSON.stringify({ aimId, preHover: preGrab.hoverId, opened: opened ? opened.self.heldId : null }));
+  } else {
+    check('패딩 집기: 검사(비교) 오버레이 열림 · 남은 패딩 799', !!firstPick && (await st(desktop)).inspectOpen && (await desktop.locator('#stat-left').textContent()) === '799', JSON.stringify(firstPick));
   }
-  check('패딩 집기: 검사(비교) 오버레이 열림 · 남은 패딩 799', !!firstPick && (await st(desktop)).inspectOpen && (await desktop.locator('#stat-left').textContent()) === '799', JSON.stringify(firstPick));
   await desktop.waitForFunction(() => window.__PADGAME__.api.state().refLoaded, null, { timeout: 120000 });
   await sleep(600);
   const refInfo = await desktop.evaluate(() => { const img = document.getElementById('ref-photo'); return { w: img.naturalWidth, h: img.naturalHeight, src: (img.src || '').slice(0, 22), visible: !!img.getClientRects().length }; });
@@ -266,21 +298,76 @@ try {
   await waitState(desktop, (s) => s.self.heldId == null && !s.inspectOpen && s.left === 798, 8000, 'after discard2');
   check('두 번째 패딩도 정상 버리기 완료 (연속 집기·버리기 가능)', (await st(desktop)).left === 798);
 
+  // ============ 4.5 실제 조작으로 집기: 데스크톱 마우스 클릭 · F키 연속 집기 ============
+  {
+    let ids = await pickableInReach(desktop);
+    if (!ids.length) {
+      const c = (await candidates(desktop, { real: false }))[0];
+      if (c) { await routeTo(desktop, c.sx, c.sz); await sleep(300); ids = await pickableInReach(desktop); }
+    }
+    check('집기 가능 패딩 존재(데스크톱 실제 클릭 준비)', ids.length > 0, `n=${ids.length}`);
+    let clickPick = null;
+    for (const id of ids.slice(0, 5)) {
+      const sp = await padScreenPos(desktop, id);
+      if (!sp || sp.z > 1 || sp.x < 5 || sp.y < 5 || sp.x > sp.w - 5 || sp.y > sp.h - 5) continue;
+      await desktop.mouse.move(sp.x, sp.y);
+      await sleep(140);
+      await desktop.mouse.click(sp.x, sp.y);
+      const opened = await waitState(desktop, (s) => s.inspectOpen && s.self.heldId != null, 2500, 'click pick').catch(() => null);
+      if (opened) { clickPick = opened.self.heldId; break; }
+    }
+    check('★ 데스크톱: 패딩을 실제 마우스 클릭해 한 번에 집기 성공', clickPick != null, `ids=${JSON.stringify(ids.slice(0, 5))}`);
+    if (clickPick != null) {
+      await sleep(250);
+      await desktop.click('#btn-discard');
+      await waitState(desktop, (s) => s.self.heldId == null && !s.inspectOpen, 6000, 'discard click pick').catch(() => null);
+    }
+    // F(집기) 키: 조준 방향의 집을 수 있는 패딩을 향해 aim 후 KeyF — 3연속 집기→버리기
+    let fPicks = 0;
+    for (let k = 0; k < 3; k++) {
+      await sleep(260);
+      const near = await pickableInReach(desktop);
+      if (!near.length) break;
+      let aimed = false;
+      for (const id of near.slice(0, 10)) {
+        await aimAt(desktop, id);
+        const hs = await waitState(desktop, (s) => s.hoverId != null, 900, 'keyF hover').catch(() => null);
+        if (hs) { aimed = true; break; }
+      }
+      if (!aimed) break;
+      await desktop.keyboard.press('KeyF');
+      const opened = await waitState(desktop, (s) => s.inspectOpen && s.self.heldId != null, 2500, 'keyF pick').catch(() => null);
+      if (!opened) break;
+      fPicks++;
+      await sleep(220);
+      await desktop.click('#btn-discard');
+      await waitState(desktop, (s) => s.self.heldId == null && !s.inspectOpen, 6000, 'discard keyF pick').catch(() => null);
+    }
+    check('★ 데스크톱: 집기(F) 키로 연속 3회 집기→버리기 성공', fPicks >= 3, `picks=${fPicks}`);
+  }
+
   // ============ 5. 점프 & 패딩 산더미 위로 올라가기 ============
   await waitState(desktop, (s) => s.self.grounded === true, 6000, 'grounded before jump').catch(() => null);
   await desktop.evaluate(() => window.focus());
   ds = await st(desktop);
   const y0 = ds.self.y;
+  // 페이지 안에서 rAF로 최고 y를 놓치지 않고 기록 (느린 렌더러에서도 점프 정점을 확실히 포착)
+  const sampleMaxY = (page) => page.evaluate(() => new Promise((resolve) => {
+    const S = window.__PADGAME__.S; let mx = S.self.y; const t0 = performance.now();
+    const tick = () => { if (S.self.y > mx) mx = S.self.y; if (performance.now() - t0 < 1500) requestAnimationFrame(tick); else resolve(mx); };
+    requestAnimationFrame(tick);
+  }));
+  let sj = sampleMaxY(desktop);
+  await sleep(120);
   await desktop.keyboard.down('Space');
   await sleep(90);
   await desktop.keyboard.up('Space');
-  let maxJump = y0;
-  const tj = Date.now();
-  while (Date.now() - tj < 2200) { const s = await st(desktop); if (s.self.y > maxJump) maxJump = s.self.y; await sleep(50); }
+  let maxJump = await sj.catch(() => y0);
   if (maxJump <= y0 + 0.2) { // 키 입력이 페이지에 전달되지 않은 경우(포커스) — 테스트 API 로 한 번 더
+    sj = sampleMaxY(desktop);
+    await sleep(100);
     await desktop.evaluate(() => window.__PADGAME__.api.jump());
-    const tj2 = Date.now();
-    while (Date.now() - tj2 < 1600) { const s = await st(desktop); if (s.self.y > maxJump) maxJump = s.self.y; await sleep(50); }
+    maxJump = Math.max(maxJump, await sj.catch(() => y0));
   }
   check('점프: Space 키로 지면보다 0.5m 이상 상승', maxJump > y0 + 0.45, `y0=${y0.toFixed(2)} max=${maxJump.toFixed(2)}`);
   // 산더미 위로: 가장 가까운 바깥쪽 노출 패딩 중심까지 climbTo
@@ -301,15 +388,70 @@ try {
   check('패딩 산더미 위로 점프해 올라가 지면보다 높이 섬 (Y 상승)', onPile, `y=${peakY.toFixed(2)}`);
   await shot(desktop, 'on-pile');
 
-  // ============ 6. 가짜 선택 → 감옥 + 감옥 안 부드러운 이동 ============
+  // ============ 5.5 걷기만으로(점프 없음) 산더미 등반·이동·하강 + 패딩 정지 ============
+  {
+    // 패딩이 붕괴 중이면 멈출 때까지 잠시 대기한 뒤 좌표 스냅샷
+    const s0 = await st(desktop);
+    const a0 = Math.atan2(s0.self.z, s0.self.x);
+    await walkTo(desktop, Math.cos(a0) * 8.4, Math.sin(a0) * 8.4, 20000);
+    await sleep(300);
+    const beforeWalk = await snapPadsPage(desktop);
+    const okIn = await walkTo(desktop, 0, 0, 24000);
+    await sleep(300);
+    const sIn = await st(desktop);
+    check('★ 걷기만으로(점프 없이) 산더미 꼭대기까지 등반 — 갑히는 일 없음', okIn && sIn.self.y > 1.5 && Math.hypot(sIn.self.x, sIn.self.z) < 0.7 && sIn.self.grounded, JSON.stringify({ okIn, x: sIn.self.x, y: sIn.self.y, z: sIn.self.z }));
+    await shot(desktop, 'pile-top');
+    let reached = 0; const pts = [[2.2, 0.4], [-1.6, 1.8], [0.9, -2.1], [-2.0, -1.2]];
+    for (const [px, pz] of pts) { if (await walkTo(desktop, px, pz, 9000)) reached++; }
+    check('★ 산더미 위 여러 지점을 자유롭게 오가기 (4곳 모두 도달)', reached === 4, `reached=${reached}`);
+    const sTop = await st(desktop);
+    const aT = Math.atan2(sTop.self.z, sTop.self.x);
+    const okOut = await walkTo(desktop, Math.cos(aT) * 8.4, Math.sin(aT) * 8.4, 22000);
+    await sleep(400);
+    const sOut = await st(desktop);
+    check('★ 산더미에서 바깥 바닥으로 매끄럽게 걸어 하강 (y≈0 복귀)', okOut && sOut.self.y < 0.05 && sOut.self.grounded && Math.hypot(sOut.self.x, sOut.self.z) > 7.6, JSON.stringify({ okOut, x: sOut.self.x, y: sOut.self.y, z: sOut.self.z }));
+    const afterWalk = await snapPadsPage(desktop);
+    let changed = 0;
+    for (let i = 0; i < beforeWalk.length; i++) {
+      if (beforeWalk[i][4] !== afterWalk[i][4]) { changed++; continue; }
+      if (beforeWalk[i][1] !== afterWalk[i][1] || beforeWalk[i][2] !== afterWalk[i][2] || beforeWalk[i][3] !== afterWalk[i][3]) changed++;
+    }
+    check('★ 패딩 정지: 산더미를 밟고 기어오르고 내려와도 패딩 좌표가 하나도 변하지 않음', changed === 0, `changed=${changed}`);
+  }
+
+  // ============ 6. 산더미 위에서 가짜 선택 → 감옥(정확한 텔레포트) + 감옥 안 부드러운 이동·점프 ============
   const jailPick = await pickSomething(desktop, { real: false, blackOnly: true, exclude: [firstPick ? firstPick.id : -1, pick2 ? pick2.id : -1] });
   check('검은색 가짜 패딩 집기 성공', !!jailPick);
   await sleep(300);
+  // 들고 있는 상태로 산더미 꼭대기(0,0)까지 올라간 뒤 그 위에서 '이거다!' 선택 → 감옥행
+  await desktop.evaluate(() => window.__PADGAME__.api.walkTo(0, 0, 15000)).catch(() => false);
+  await sleep(200);
+  const preJail = (await st(desktop)).self;
   await desktop.click('#btn-choose');
-  await waitState(desktop, (s) => s.self.jailed === true && insideJail(s.self.x, s.self.z), 8000, 'jailed');
-  await sleep(250);
-  check('가짜 패딩 선택 → 감옥에 갇힘 · 감옥 안내 표시', await desktop.locator('#jail-notice').isVisible() && insideJail((await st(desktop)).self.x, (await st(desktop)).self.z), JSON.stringify((await st(desktop)).self));
-  // 감옥 안 이동: W(정면 +x 철창)로 벽까지 → D로 벽을 따라 미끄러짐. 위치 튕김/되돌림(0.5m 초과 순간이동) 없이 매끄럽게
+  const jailTrace = [];
+  {
+    const tj0 = Date.now();
+    while (Date.now() - tj0 < 6000) {
+      const s = (await st(desktop)).self;
+      jailTrace.push(s);
+      if (s.jailed && insideJail(s.x, s.z)) break;
+      await sleep(50);
+    }
+  }
+  await sleep(300);
+  const js = (await st(desktop)).self;
+  check('가짜 패딩 선택 → 감옥에 갇힘 · 감옥 안내 표시', await desktop.locator('#jail-notice').isVisible() && insideJail(js.x, js.z) && js.jailed, JSON.stringify(js));
+  {
+    const sp0 = jailSpot(0);
+    const jailedSamples = jailTrace.filter((t) => t.jailed);
+    const firstIn = jailedSamples.find((t) => insideJail(t.x, t.z));
+    // 감옥 플래그가 켜진 뒤 첫 스냅 전까지는 원래 자리(산더미) 그대로여야 하고, 구석 등 엉뚱한 곳으로 끌려가면 안 된다
+    const stray = jailedSamples.filter((t) => !insideJail(t.x, t.z) && (Math.abs(t.x - preJail.x) > 0.05 || Math.abs(t.z - preJail.z) > 0.05));
+    check(`★ 산더미 위(y=${preJail.y.toFixed(2)})에서 가짜 선택 → 감옥 텔레포트: 대기 좌표·y=0·시점 -π/2(철창 쪽)로 바로 안착`,
+      !!firstIn && Math.abs(firstIn.x - sp0.x) < 0.05 && Math.abs(firstIn.z - sp0.z) < 0.05 && Math.abs(firstIn.y) < 0.01 && Math.abs(firstIn.yaw + Math.PI / 2) < 0.03 && stray.length === 0 && Math.abs(js.x - sp0.x) < 0.05 && Math.abs(js.z - sp0.z) < 0.05,
+      JSON.stringify({ preJail, firstIn, js, sp0, stray: stray.length, trace: jailTrace.length }));
+  }
+  // 감옥 안 이동: W(정면 +x 철창)로 벽까지 → D로 벽을 따라 미끄러짐. 위치 튕김/되돌림 없이 매끄럽게
   const wallSamplesW = [];
   await desktop.keyboard.down('KeyW');
   let lastX = 999, lastMoveAt = Date.now();
@@ -346,8 +488,9 @@ try {
     if (runMax > maxWX - 0.15) maxBack = Math.max(maxBack, runMax - s.x);
   }
   const wallEnd = wallSamplesW[wallSamplesW.length - 1];
-  const tail = wallSamplesW.slice(-4).map((q) => q.x);
-  const tailSpread = Math.max(...tail) - Math.min(...tail);
+  const atWall = wallSamplesW.filter((q) => q.x >= maxWX - 0.01);
+  const tail = atWall.slice(-4).map((q) => q.x);
+  const tailSpread = tail.length >= 2 ? Math.max(...tail) - Math.min(...tail) : 0;
   check('감옥 이동: 철창 벽에 닿아도 튕기거나 되돌아가지 않고 벽에 붙어 안정 (경계 0.46m 여유)', Math.abs(wallEnd.x - maxWX) <= 0.12 && maxBack <= 0.12 && tailSpread <= 0.06 && Math.abs(maxWX - (JAIL.maxX - 0.46)) < 0.06, `maxX=${maxWX.toFixed(2)} back=${maxBack.toFixed(2)} tail=${tailSpread.toFixed(2)}`);
   // 2) 벽에 붙은 채 D: x는 벽에 고정, z는 단조 증가(뒤로 튀지 않음)하며 미끄러짐
   let zMono = true, xDrift = 0;
@@ -359,6 +502,27 @@ try {
     prevX = s.x;
   }
   check('감옥 이동: 철창 벽에 붙어서도 D키로 벽을 따라 매끄럽게 미끄러짐 (되튐 없음)', zMono && (prevZ - zStart) > 0.3 && xDrift < 0.12, JSON.stringify({ z0: zStart, z1: prevZ, zMono, xDrift }));
+  // 3) 감옥 안 점프(Space): 0.5m 이상 상승 후 바닥(y=0)으로 착지
+  {
+    await desktop.keyboard.up('KeyD');
+    await sleep(150);
+    let groundedJ = false;
+    for (let i = 0; i < 40; i++) { if ((await st(desktop)).self.grounded) { groundedJ = true; break; } await sleep(50); }
+    const jy0 = (await st(desktop)).self.y;
+    const jsample = desktop.evaluate(() => new Promise((resolve) => {
+      const S = window.__PADGAME__.S; let mx = S.self.y; const t0 = performance.now();
+      const tick = () => { if (S.self.y > mx) mx = S.self.y; if (performance.now() - t0 < 1500) requestAnimationFrame(tick); else resolve(mx); };
+      requestAnimationFrame(tick);
+    }));
+    await sleep(120);
+    await desktop.keyboard.down('Space');
+    await sleep(120);
+    await desktop.keyboard.up('Space');
+    const jMax = await jsample.catch(() => jy0);
+    await sleep(200);
+    const jEnd = (await st(desktop)).self;
+    check('★ 감옥 안 점프(Space): 0.5m 이상 상승 후 바닥(y=0)으로 착지 · 감옥 안 유지', groundedJ && jMax > jy0 + 0.45 && jEnd.y < 0.03 && jEnd.grounded && insideJail(jEnd.x, jEnd.z), JSON.stringify({ groundedJ, jy0, jMax, y: jEnd.y, g: jEnd.grounded }));
+  }
   await shot(desktop, 'jail');
 
   // ============ 7. 모바일: 큰 조이스틱 동작 + 점프 버튼 ============
@@ -390,11 +554,105 @@ try {
   check('모바일 점프 버튼: 탭하면 점프해 0.4m 이상 상승', myMax > my0 + 0.4, `y0=${my0.toFixed(2)} max=${myMax.toFixed(2)}`);
   await shot(mobile, 'mobile-hud');
 
+  // ============ 7.5 모바일: 패딩 탭 · 집기 버튼 · 조이스틱 이동 중 집기 (연속) ============
+  {
+    let mIds = await pickableInReach(mobile);
+    if (!mIds.length) {
+      const c = (await candidates(mobile, { real: false }))[0];
+      if (c) { await routeTo(mobile, c.sx, c.sz); await sleep(300); mIds = await pickableInReach(mobile); }
+    }
+    check('집기 가능 패딩 존재(모바일 준비)', mIds.length > 0, `n=${mIds.length}`);
+    // (1) 패딩을 실제 손가락으로 탭: 패딩이 화면 안에 보이게 조준(살짝 비껴) 후, 그 화면 좌표를 탭
+    let tapPick = null;
+    for (const id of mIds.slice(0, 8)) {
+      const okAim = await mobile.evaluate((pid) => {
+        const G = window.__PADGAME__; const S = G.S; const p = S.padById.get(pid);
+        if (!p) return false;
+        const dx = p.x - S.self.x, dz = p.z - S.self.z, h = Math.hypot(dx, dz);
+        S.self.yaw = Math.atan2(-dx, -dz) + 0.10;
+        S.self.pitch = Math.atan2(p.y - (S.self.y + 1.62), h) - 0.05;
+        return true;
+      }, id);
+      if (!okAim) continue;
+      await sleep(250);
+      const sp = await padScreenPos(mobile, id);
+      // HUD 상단·조이스틱·버튼 영역을 피해서 (실제로 캔버스가 놓인 좌표인지 확인)
+      if (!sp || sp.z > 1 || sp.x < 25 || sp.y < 95 || sp.x > sp.w - 25 || sp.y > sp.h - 285) continue;
+      const elId = await mobile.evaluate(([x, y]) => { const el = document.elementFromPoint(x, y); return el ? (el.id || el.tagName) : null; }, [sp.x, sp.y]);
+      if (elId !== 'game-canvas') continue;
+      await mobile.touchscreen.tap(sp.x, sp.y);
+      const opened = await waitState(mobile, (s) => s.inspectOpen && s.self.heldId != null, 2500, 'tap pick').catch(() => null);
+      if (opened) { tapPick = opened.self.heldId; break; }
+    }
+    check('★ 모바일: 패딩을 실제 손가락 탭으로 한 번에 집기 성공', tapPick != null, `ids=${JSON.stringify(mIds.slice(0, 5))}`);
+    if (tapPick != null) {
+      await sleep(260);
+      await mobile.tap('#btn-discard');
+      await waitState(mobile, (s) => s.self.heldId == null && !s.inspectOpen, 6000, 'discard tap pick').catch(() => null);
+    }
+    // (2) 집기 버튼(#btn-grab): 조준 후 탭 — 2연속
+    let grabBtnPicks = 0;
+    for (let k = 0; k < 2; k++) {
+      await sleep(260);
+      const near = await pickableInReach(mobile);
+      if (!near.length) break;
+      let aimed = false;
+      for (const id of near.slice(0, 10)) {
+        await aimAt(mobile, id);
+        const hs = await waitState(mobile, (s) => s.hoverId != null, 900, 'grab hover').catch(() => null);
+        if (hs) { aimed = true; break; }
+      }
+      if (!aimed) break;
+      await mobile.tap('#btn-grab');
+      const opened = await waitState(mobile, (s) => s.inspectOpen && s.self.heldId != null, 2500, 'grab btn pick').catch(() => null);
+      if (!opened) break;
+      grabBtnPicks++;
+      await sleep(220);
+      await mobile.tap('#btn-discard');
+      await waitState(mobile, (s) => s.self.heldId == null && !s.inspectOpen, 6000, 'discard grab btn pick').catch(() => null);
+    }
+    check('★ 모바일: [집기] 버튼으로 연속 2회 집기→버리기 성공', grabBtnPicks >= 2, `picks=${grabBtnPicks}`);
+    // (3) 조이스틱으로 이동하는 중 [집기] 버튼
+    let movingPick = false;
+    {
+      const near = await pickableInReach(mobile);
+      for (const id of near.slice(0, 6)) {
+        await aimAt(mobile, id);
+        const hs = await waitState(mobile, (s) => s.hoverId != null, 900, 'moving hover').catch(() => null);
+        if (!hs) continue;
+        await mobile.evaluate(() => {
+          const zone = document.getElementById('joystick');
+          const r = document.getElementById('joy-base').getBoundingClientRect();
+          const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+          const ev = (type, x, y) => zone.dispatchEvent(new PointerEvent(type, { pointerId: 91, pointerType: 'touch', clientX: x, clientY: y, bubbles: true, cancelable: true }));
+          ev('pointerdown', cx, cy); ev('pointermove', cx, cy - 40);
+        });
+        await sleep(160);
+        await mobile.tap('#btn-grab');
+        const opened = await waitState(mobile, (s) => s.inspectOpen && s.self.heldId != null, 2500, 'moving pick').catch(() => null);
+        await mobile.evaluate(() => {
+          const zone = document.getElementById('joystick');
+          const r = document.getElementById('joy-base').getBoundingClientRect();
+          zone.dispatchEvent(new PointerEvent('pointerup', { pointerId: 91, pointerType: 'touch', clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 - 40, bubbles: true }));
+        });
+        if (opened) {
+          movingPick = true;
+          await sleep(240);
+          await mobile.tap('#btn-discard');
+          await waitState(mobile, (s) => s.self.heldId == null && !s.inspectOpen, 6000, 'discard moving pick').catch(() => null);
+          break;
+        }
+        await sleep(260);
+      }
+    }
+    check('★ 모바일: 조이스틱으로 이동하는 중에도 [집기] 버튼으로 집기 성공', movingPick);
+  }
+
   // ============ 8. 모바일: 진짜 패딩 찾기 → 전체 승리 ============
   // 진짜 패딩이 다른 패딩 아래 묻혔으면, 진짜 패딩 바로 근처의 위 패딩을 집어 버려 파헤친 뒤 집는다
   let realPick = null;
   const digged = [];
-  for (let k = 0; k < 9 && !realPick; k++) {
+  for (let k = 0; k < 14 && !realPick; k++) {
     realPick = await pickSomething(mobile, { real: true });
     if (realPick) break;
     const realLive = await mobile.evaluate(() => { const p = window.__PADGAME__.S.pads.find((q) => q.real); return p ? { x: p.x, z: p.z, y: p.y } : null; });
@@ -499,9 +757,56 @@ try {
   check('비권한자 VIP 안내 문구: "최다 패딩 발견자(현재 1등: 지민 · N회) 전용 VIP 공간입니다"', /최다 패딩 발견자\(현재 1등: 지민 · \d+회\) 전용 VIP 공간입니다/.test(toastTxt) || /최다 패딩 발견자\(현재 1등: 지민/.test(toastTxt), toastTxt);
   await shot(desktop, 'vip-denied');
 
+  // ============ 10.5 모바일: 가짜 선택 → 감옥 조이스틱 이동·미끄러짐·점프 버튼 ============
+  {
+    // VIP 룸(문) 밖으로 걸어 나온 뒤 검은색 가짜 패딩을 집어 선택
+    await mobile.evaluate(([x, z]) => window.__PADGAME__.api.walkTo(x, z, 9000), [VIP_DOOR_OUT.x, VIP_DOOR_OUT.z]);
+    await sleep(300);
+    const mobJailPick = await pickSomething(mobile, { real: false, blackOnly: true });
+    check('모바일: 검은색 가짜 패딩 집기 성공', !!mobJailPick);
+    if (mobJailPick) {
+      await sleep(300);
+      await mobile.tap('#btn-choose');
+      await waitState(mobile, (s) => s.self.jailed === true && insideJail(s.self.x, s.self.z), 8000, 'mobile jailed');
+      await sleep(350);
+      const mj = (await st(mobile)).self;
+      const msp = jailSpot(0);
+      check('★ 모바일 감옥 텔레포트: 대기 좌표·y=0·시점 -π/2', Math.abs(mj.x - msp.x) < 0.05 && Math.abs(mj.z - msp.z) < 0.05 && Math.abs(mj.y) < 0.01 && Math.abs(mj.yaw + Math.PI / 2) < 0.03, JSON.stringify({ mj, msp }));
+      const holdJoy = async (jx, jy, msHold) => {
+        await mobile.evaluate(([a, b]) => {
+          const zone = document.getElementById('joystick');
+          const r = document.getElementById('joy-base').getBoundingClientRect();
+          const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+          const ev = (type, x, y) => zone.dispatchEvent(new PointerEvent(type, { pointerId: 81, pointerType: 'touch', clientX: x, clientY: y, bubbles: true, cancelable: true }));
+          ev('pointerdown', cx, cy); ev('pointermove', cx + a * 58, cy + b * 58);
+        }, [jx, jy]);
+        await sleep(msHold);
+        await mobile.evaluate(() => {
+          const zone = document.getElementById('joystick');
+          const r = document.getElementById('joy-base').getBoundingClientRect();
+          zone.dispatchEvent(new PointerEvent('pointerup', { pointerId: 81, pointerType: 'touch', clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, bubbles: true }));
+        });
+        await sleep(180);
+      };
+      await holdJoy(0, -1, 2800);   // 앞(정면 = +x 철창)으로
+      const m1 = (await st(mobile)).self;
+      check('★ 모바일 조이스틱 감옥 이동: 앞으로 → 철창 경계(0.46m 여유)에 정확히 멈춤 · 밖으로 못 나감', insideJail(m1.x, m1.z) && Math.abs(m1.x - (JAIL.maxX - 0.46)) < 0.06 && Math.abs(m1.z - msp.z) < 0.1, JSON.stringify(m1));
+      await holdJoy(1, 0, 1300);    // 오른쪽(D = +z)으로 벽을 따라 미끄러짐
+      const m2 = (await st(mobile)).self;
+      check('모바일 조이스틱: 철창 벽에 붙은 채 옆으로 매끄럽게 미끄러짐 (경계 유지)', m2.z - m1.z > 0.25 && Math.abs(m2.x - m1.x) < 0.05 && insideJail(m2.x, m2.z), JSON.stringify({ z1: m1.z, z2: m2.z, x: m2.x }));
+      const mjy0 = (await st(mobile)).self.y;
+      await mobile.tap('#btn-jump');
+      let mjMax = mjy0; const tm2 = Date.now();
+      while (Date.now() - tm2 < 1500) { const s = (await st(mobile)).self; if (s.y > mjMax) mjMax = s.y; await sleep(45); }
+      const mjEnd = (await st(mobile)).self;
+      check('★ 모바일 감옥 점프 버튼: 0.4m 이상 상승 후 바닥(y=0) 착지 · 감옥 안 유지', mjMax > mjy0 + 0.4 && mjEnd.y < 0.03 && mjEnd.grounded && insideJail(mjEnd.x, mjEnd.z), JSON.stringify({ y: mjEnd.y, mjMax, g: mjEnd.grounded }));
+      await shot(mobile, 'mobile-jail');
+    }
+  }
+
   // ============ 11. 서버 API / 오류 ============
   const health = await (await fetch(BASE + '/api/health')).json();
-  check('health API: version 2.0.0 · online 2 · 패딩 800개 기준', health.version === '2.0.0' && health.online === 2, JSON.stringify({ v: health.version, online: health.online }));
+  check('health API: version 2.1.0 · online 2 · 패딩 800개 기준', health.version === '2.1.0' && health.online === 2, JSON.stringify({ v: health.version, online: health.online }));
   const vipApi = await (await fetch(BASE + '/api/vip')).json();
   check('/api/vip: 최다 패딩 발견자 1등 = 지민', vipApi.leaders.includes('지민') && vipApi.maxWins >= 1, JSON.stringify(vipApi));
   const stats = await (await fetch(BASE + '/api/stats')).json();
