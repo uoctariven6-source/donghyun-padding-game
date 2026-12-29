@@ -1,0 +1,21 @@
+{
+  "name": "donghyun-padding-game",
+  "version": "1.0.0",
+  "description": "《동현의 패딩 찾기》 — 아주 큰 강당에 쌓인 500개 패딩 산더미 속에서 진짜 동현의 검은 패딩을 찾아내는 실시간 멀티플레이 3D 1인칭 게임 (Three.js r169 로컬 번들, Express + ws, Neon Postgres, Render Free)",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test/unit.mjs && node test/mp.mjs"
+  },
+  "engines": { "node": ">=18" },
+  "dependencies": {
+    "express": "^4.19.2",
+    "pg": "^8.13.1",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@neondatabase/serverless": "^1.2.2"
+  },
+  "license": "MIT"
+}

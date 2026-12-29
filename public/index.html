@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0d1016" />
+  <title>동현의 패딩 찾기 — 3D 멀티플레이</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2310141c'/%3E%3Cpath d='M16 5c-2.4 0-4 1.5-4 3.4H9.5C7.6 8.4 6 10 6 12v3c0 1 .8 1.8 1.8 1.8h1.4V25c0 1.1.9 2 2 2h9.6c1.1 0 2-.9 2-2v-8.2h1.4c1 0 1.8-.8 1.8-1.8v-3c0-2-1.6-3.6-3.5-3.6H20c0-1.9-1.6-3.4-4-3.4z' fill='%23f2c14a'/%3E%3Cpath d='M16 8.6V25M12 9l4 1.6L20 9' stroke='%2310141c' stroke-width='1.8' fill='none'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="./css/style.css" />
+</head>
+<body>
+  <canvas id="game-canvas"></canvas>
+
+  <!-- ============ 로딩 ============ -->
+  <div id="loading" class="overlay">
+    <div class="loading-box">
+      <div class="spinner"></div>
+      <div id="loading-text">강당 준비 중…</div>
+      <div class="loading-bar"><div id="loading-fill"></div></div>
+    </div>
+  </div>
+
+  <!-- ============ 입장 화면 ============ -->
+  <div id="screen-join" class="screen hidden">
+    <div class="join-card">
+      <div class="join-badge"><span data-icon="logo" data-size="30"></span></div>
+      <div class="join-kicker">실시간 멀티플레이 · 3D 1인칭</div>
+      <h1>동현의 패딩 찾기</h1>
+      <p class="join-desc">거대한 강당에 쌓인 <b>500개의 패딩 산더미</b>.<br />그 속에 숨은 <b>진짜 동현의 검은 패딩</b>은 단 하나!</p>
+      <form id="join-form" autocomplete="off">
+        <label for="nickname">닉네임</label>
+        <div class="join-row">
+          <input id="nickname" name="nickname" type="text" maxlength="12" placeholder="닉네임만 입력하면 바로 입장" />
+          <button type="submit" class="btn primary big">강당 입장</button>
+        </div>
+      </form>
+      <div class="join-rules">
+        <div class="rule"><span class="rule-ico gold" data-icon="target"></span><div><b>찾기</b> — 패딩 하나를 들어 참고 사진과 360° 비교</div></div>
+        <div class="rule"><span class="rule-ico green" data-icon="check"></span><div><b>이거다! 선택</b> — 진짜면 전체 승리, 가짜면 감옥행</div></div>
+        <div class="rule"><span class="rule-ico red" data-icon="trash"></span><div><b>아니다, 버리기</b> — 진짜를 버리면 전체 실패!</div></div>
+      </div>
+    </div>
+    <div class="join-foot">PC: WASD / 방향키 이동 · 마우스 드래그 시점 · 클릭/F 집기 &nbsp;|&nbsp; 모바일: 조이스틱 · 화면 드래그 · 패딩 터치</div>
+  </div>
+
+  <!-- ============ HUD ============ -->
+  <div id="hud" class="hidden">
+    <div id="hud-top">
+      <div class="hud-card round-card">
+        <span class="round-label">ROUND</span>
+        <span id="round-no">#1</span>
+        <span id="round-phase" class="phase-chip">진행 중</span>
+      </div>
+      <div class="hud-stats">
+        <div class="stat" title="현재 접속자 수"><span data-icon="users" data-size="16"></span><span class="stat-label">접속</span><b id="stat-online">1</b></div>
+        <div class="stat" title="산더미에 남은 패딩 수"><span data-icon="padding" data-size="16"></span><span class="stat-label">남은 패딩</span><b id="stat-left">500</b></div>
+        <div class="stat" title="감옥에 갇힌 사람 수"><span data-icon="jail" data-size="16"></span><span class="stat-label">감옥</span><b id="stat-jail">0</b></div>
+      </div>
+      <div class="hud-actions">
+        <button id="btn-panel" class="icon-btn" title="채팅/소식"><span data-icon="chat" data-size="18"></span></button>
+        <button id="btn-pointer" class="icon-btn desktop-only" title="마우스 고정 (L)"><span data-icon="pointer" data-size="18"></span></button>
+      </div>
+    </div>
+
+    <div id="crosshair"><span></span></div>
+    <div id="prompt" class="hidden"></div>
+    <div id="banner" class="hidden"></div>
+    <div id="toast" class="hidden"></div>
+
+    <div id="jail-notice" class="hidden">
+      <span data-icon="jail" data-size="18"></span>
+      <div><b>감옥에 갇혔습니다</b><span>다음 라운드가 시작될 때까지 나올 수 없습니다. 밖을 보며 채팅으로 응원할 수 있어요.</span></div>
+    </div>
+
+    <div id="side-panel">
+      <div class="panel-head"><span data-icon="chat" data-size="15"></span> 강당 소식 <span id="panel-round" class="panel-round"></span></div>
+      <div id="log-list"></div>
+      <form id="chat-form" autocomplete="off">
+        <input id="chat-input" type="text" maxlength="120" placeholder="메시지 입력…" />
+        <button type="submit" class="icon-btn send" title="보내기"><span data-icon="send" data-size="17"></span></button>
+      </form>
+    </div>
+
+    <!-- 모바일 컨트롤 -->
+    <div id="joystick" class="mobile-only">
+      <div id="joy-base"><div id="joy-knob"></div></div>
+    </div>
+    <button id="btn-grab" class="mobile-only grab-btn"><span data-icon="target" data-size="18"></span>집기</button>
+  </div>
+
+  <!-- ============ 패딩 비교(검사) 오버레이 ============ -->
+  <div id="inspect" class="hidden">
+    <div class="inspect-wrap">
+      <section class="inspect-card held">
+        <header class="inspect-head">
+          <div><span class="tag mine">내가 든 패딩</span><span id="inspect-code" class="code-chip">P-000</span></div>
+          <button id="btn-inspect-close" class="icon-btn" title="닫기" disabled><span data-icon="close" data-size="18"></span></button>
+        </header>
+        <div class="inspect-stage">
+          <canvas id="inspect-canvas"></canvas>
+          <div class="inspect-hint"><span data-icon="rotate" data-size="14"></span> 드래그로 360° 돌려보세요</div>
+        </div>
+        <div class="inspect-actions">
+          <button id="btn-choose" class="btn choose"><span data-icon="check" data-size="19"></span><span><b>이거다! 선택</b><small>진짜면 승리 · 가짜면 감옥행</small></span></button>
+          <button id="btn-discard" class="btn discard"><span data-icon="trash" data-size="19"></span><span><b>아니다, 버리기</b><small>영구 제거 · 진짜면 전체 실패</small></span></button>
+        </div>
+      </section>
+      <section class="inspect-card refcard">
+        <header class="inspect-head">
+          <div><span class="tag ref">찾아야 하는<br class="m-only"> 동현의 패딩</span><span class="ref-sub">검은색 · 단 1개</span></div>
+        </header>
+        <div class="ref-frame">
+          <img id="ref-photo" alt="동현의 패딩 참고 사진" />
+          <div id="ref-loading" class="ref-loading"><div class="spinner small"></div>참고 사진 렌더링 중…</div>
+        </div>
+        <div class="ref-note">앞면 · 뒷면 · 디테일을 내가 든 패딩과 하나하나 비교하세요.</div>
+      </section>
+    </div>
+  </div>
+
+  <!-- ============ 라운드 결과 ============ -->
+  <div id="result-overlay" class="hidden">
+    <div class="result-box">
+      <div id="result-icon"></div>
+      <div id="result-kicker"></div>
+      <h2 id="result-title"></h2>
+      <div id="result-sub"></div>
+      <div class="result-timer"><span id="result-countdown">5</span>초 후 새 라운드 시작</div>
+    </div>
+  </div>
+
+  <script type="module" src="./js/main.js"></script>
+</body>
+</html>
